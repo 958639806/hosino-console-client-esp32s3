@@ -1,5 +1,6 @@
-idf_component_register(SRCS "hosino_media_player.c" "media_profile.c"
+idf_component_register(SRCS "hosino_media_player.c" "media_profile.c" "local_mjpeg.c"
     INCLUDE_DIRS "include"
+    LDFRAGMENTS "jpeg_hot.lf"
     REQUIRES esp_common
     PRIV_REQUIRES esp_player esp_audio_render esp_video_render esp_extractor esp_audio_codec esp_video_codec
                   gmf_core gmf_audio gmf_video

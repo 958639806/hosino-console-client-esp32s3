@@ -20,11 +20,20 @@ from common import ApiError, bvid, page, positive, private_read, private_write, 
 
 API = "https://api.bilibili.com"
 PASSPORT = "https://passport.bilibili.com"
+LIVE_API = "https://api.live.bilibili.com"
+MESSAGE_API = "https://message.bilibili.com"
+REQUEST_ORIGINS = {"main": API, "live": LIVE_API, "message": MESSAGE_API}
 REFERER = "https://www.bilibili.com/"
 COOKIE_NAMES = {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"}
+LOGIN_COOKIES = {"SESSDATA", "bili_jct", "DedeUserID"}
+COVER_HOSTS = {"i0.hdslb.com", "i1.hdslb.com", "i2.hdslb.com"}
 HANDOFF_HOSTS = {"passport.bilibili.com", "passport.biligame.com", "www.bilibili.com"}
 MIXIN = (46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
          27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13)
+
+
+def valid_cookie_value(value):
+    return isinstance(value, str) and 0 < len(value) <= 8192 and value.isascii() and not re.search(r"[\x00-\x20\x7f]", value)
 
 
 def clean(value, limit=160):
@@ -43,14 +52,42 @@ def duration(value):
     return None
 
 
+def cover_url(value):
+    """Normalize observed public cover CDN URLs, never video sources/auth URLs.
+
+    Current public metadata uses HTTP pic URLs even though the same static
+    image is available via HTTPS. Only these observed image hosts/paths may
+    be upgraded; bad/unsupported values remain an empty placeholder.
+    """
+    if (not isinstance(value, str) or not 0 < len(value) <= 1024 or not value.isascii()
+            or any(ord(char) <= 32 or ord(char) == 127 for char in value)
+            or any(char in value for char in "\\?#%")):
+        return ""
+    if value.startswith("//"):
+        value = "https:" + value
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (parsed.scheme not in ("http", "https") or parsed.hostname not in COVER_HOSTS
+            or parsed.username is not None or parsed.password is not None
+            or port not in (None, 80 if parsed.scheme == "http" else 443)
+            or not re.fullmatch(r"/bfs/[A-Za-z0-9_/.-]+\.(?:jpg|jpeg|png|webp)", parsed.path, re.I)
+            or any(part in (".", "..") for part in parsed.path.split("/"))):
+        return ""
+    return "https://" + parsed.hostname + parsed.path
+
+
 def video_row(raw):
     owner = raw.get("owner") or raw.get("upper") or {}
-    cover = raw.get("pic") or raw.get("cover") or ""
-    if isinstance(cover, str) and cover.startswith("//"):
-        cover = "https:" + cover
+    owner = owner if isinstance(owner, dict) else {}
+    author_mid = raw.get("author_mid") or owner.get("mid") or raw.get("mid")
+    cover = cover_url(raw.get("pic") or raw.get("cover") or "")
     return {"bvid": raw.get("bvid") or "", "cid": raw.get("cid"),
             "title": clean(raw.get("title")), "author": clean(raw.get("author") or owner.get("name"), 64),
-            "duration": duration(raw.get("duration")), "cover": cover if str(cover).startswith("https://") else ""}
+            "author_mid": author_mid if type(author_mid) is int and 0 < author_mid <= 2**53 - 1 else 0,
+            "duration": duration(raw.get("duration")), "cover": cover}
 
 
 def wbi_parameters(params, key, timestamp=None):
@@ -118,15 +155,42 @@ class BiliClient:
                 self._set_cookie(key, value)
 
     def _set_cookie(self, key, value):
-        if key in COOKIE_NAMES and isinstance(value, str) and len(value) <= 8192 and not re.search(r"[\x00-\x20\x7f]", value):
+        if key in COOKIE_NAMES and valid_cookie_value(value):
             self.session.cookies.set(key, value, domain=".bilibili.com", path="/")
 
     def cookie(self, key):
-        return next((cookie.value for cookie in self.session.cookies.jar
-                     if cookie.name == key and cookie.domain.lstrip(".") == "bilibili.com"), "")
+        with self.lock:
+            return next((cookie.value for cookie in self.session.cookies.jar
+                         if cookie.name == key and cookie.domain.lstrip(".") == "bilibili.com" and cookie.path == "/"), "")
 
-    def _save(self):
-        private_write(self.cookie_file, {"schema": 1, "cookies": {key: self.cookie(key) for key in COOKIE_NAMES if self.cookie(key)}})
+    def _credentials(self):
+        return {key: value for key in COOKIE_NAMES if valid_cookie_value(value := self.cookie(key))}
+
+    def _swap_auth_cookies(self, replacement):
+        jar = self.session.cookies.jar
+        previous = [cookie for cookie in jar if cookie.name in COOKIE_NAMES]
+        for cookie in previous:
+            jar.clear(cookie.domain, cookie.path, cookie.name)
+        for cookie in replacement:
+            jar.set_cookie(cookie)
+        return previous
+
+    def _persist_verified(self, mid, *, change_account=False):
+        credentials = self._credentials()
+        require(LOGIN_COOKIES <= credentials.keys() and type(mid) is int and mid > 0
+                and credentials["DedeUserID"] == str(mid), "account_credentials_invalid",
+                "登录凭据不完整或与B站账号不匹配，请重新扫码", 502)
+        try:
+            saved = json.loads(private_read(self.cookie_file)) if self.cookie_file.exists() else None
+            if saved is not None and not change_account:
+                previous = saved.get("cookies") if isinstance(saved, dict) else None
+                require(isinstance(previous, dict) and previous.get("DedeUserID") == str(mid),
+                        "account_credentials_invalid", "服务器保存的是另一个账号，请扫码确认更换", 502)
+                if previous == credentials:
+                    return
+            private_write(self.cookie_file, {"schema": 1, "cookies": credentials})
+        except (OSError, ValueError):
+            raise ApiError("account_storage", "服务器暂时无法读写登录记录，请稍后重试", 503) from None
 
     def _raw(self, method, url, **kwargs):
         require(time.monotonic() >= self.cooldown, "upstream_cooldown", "B站请求受限，请稍后重试", 429)
@@ -142,14 +206,18 @@ class BiliClient:
         require(len(response.content) <= 2_000_000, "upstream_too_large", "B站响应过大", 502)
         return response
 
-    def request(self, path, params=None, form=None, passport=False, allow_not_logged=False):
+    def request(self, path, params=None, form=None, passport=False, allow_not_logged=False,
+                *, service="main", payload="data", json_body=None):
         with self.lock:
             if not self.ready:
                 self._raw("GET", REFERER)
                 self.ready = True
                 time.sleep(1)
-            response = self._raw("POST" if form is not None else "GET", (PASSPORT if passport else API) + path,
-                                 params=params, data=form)
+            require(form is None or json_body is None, message="上游请求正文类型不正确")
+            origin = PASSPORT if passport else REQUEST_ORIGINS[service]
+            body_args = {"json": json_body} if json_body is not None else {"data": form}
+            response = self._raw("POST" if form is not None or json_body is not None else "GET", origin + path,
+                                 params=params, **body_args)
             self.last_response_cookies = {}
             for header in response.headers.get_list("Set-Cookie"):
                 parsed = SimpleCookie()
@@ -166,10 +234,11 @@ class BiliClient:
             if code == -101:
                 self.verified_logged_in = False
                 if allow_not_logged:
-                    return body.get("data") or {}
+                    return body.get(payload) or {}
                 raise ApiError("login_required", "请先扫码登录B站", 401)
             require(code == 0, "upstream_code_" + str(code), "B站接口返回错误（%s）" % code, 502)
-            return body.get("data") or {}
+            result = body.get(payload)
+            return {} if result is None else result
 
     def cached(self, key, seconds, loader):
         with self.lock:
@@ -215,19 +284,44 @@ class BiliClient:
 
     def detail(self, identifier):
         raw = self.detail_raw(identifier)
-        return {**video_row(raw), "description": clean(raw.get("desc"), 512),
+        description = clean(raw.get("desc"), 512).encode("utf-8")[:512].decode("utf-8", errors="ignore")
+        stats = raw.get("stat")
+        views = stats.get("view") if isinstance(stats, dict) else None
+        return {**video_row(raw), "description": description,
+                "view_count": views if type(views) is int and 0 <= views <= 2**53 - 1 else 0,
                 "pages": [{"cid": row.get("cid"), "title": clean(row.get("part")),
                            "duration": duration(row.get("duration"))} for row in raw.get("pages", [])[:100]]}
 
-    def me(self):
-        nav = self.request("/x/web-interface/nav", allow_not_logged=True)
-        self.verified_logged_in = bool(nav.get("isLogin"))
-        if not self.verified_logged_in:
+    def _account_profile(self):
+        try:
+            nav = self.request("/x/web-interface/nav")
+        except ApiError as error:
+            if error.code != "login_required":
+                raise
+            nav = {"isLogin": False}
+        require(isinstance(nav, dict) and isinstance(nav.get("isLogin"), bool),
+                "upstream_account_state", "暂时无法确认B站登录状态，请稍后重试", 502)
+        if not nav["isLogin"]:
             return {"logged_in": False, "mid": None, "name": "", "avatar": "", "level": None, "vip_label": "", "coins": None}
         return {"logged_in": True, "mid": nav.get("mid"), "name": clean(nav.get("uname"), 64),
                 "avatar": nav.get("face") or "", "level": (nav.get("level_info") or {}).get("current_level"),
                 "vip_label": clean(((nav.get("vip") or {}).get("label") or {}).get("text"), 32),
                 "coins": nav.get("money")}
+
+    def me(self):
+        with self.lock:
+            account = self._account_profile()
+            if account["logged_in"]:
+                try:
+                    self._persist_verified(account["mid"])
+                except ApiError:
+                    self.verified_logged_in = False
+                    self.cache.pop(("me",), None)
+                    raise
+            self.verified_logged_in = account["logged_in"]
+            if not self.verified_logged_in:
+                self.cache.pop(("me",), None)
+            return account
 
     def require_account(self):
         result = self.cached(("me",), 10, self.me)
@@ -275,7 +369,13 @@ class BiliClient:
 
     def qr_new(self):
         with self.lock:
-            result = self.request("/x/passport-login/web/qrcode/generate", {"source": "main-fe-header"}, passport=True)
+            previous = self._swap_auth_cookies(())
+            was_logged_in = self.verified_logged_in
+            try:
+                result = self.request("/x/passport-login/web/qrcode/generate", {"source": "main-fe-header"}, passport=True)
+            finally:
+                self._swap_auth_cookies(previous)
+                self.verified_logged_in = was_logged_in
             key, link = result.get("qrcode_key"), result.get("url")
             require(isinstance(key, str) and 0 < len(key) <= 256 and isinstance(link, str) and len(link) <= 4096,
                     "qr_response_invalid", "B站二维码数据不完整", 502)
@@ -287,17 +387,14 @@ class BiliClient:
             return {"login_id": identifier, "qr_url": link, "expires_in": 180}
 
     def _capture_handoff(self, link):
-        link = handoff_url(link)
-        values = dict(parse_qsl(urlsplit(link).query))
-        for key in COOKIE_NAMES:
-            if values.get(key):
-                self._set_cookie(key, values[key])
-        if values.get("SESSDATA"):
-            return
-        # Some current QR responses issue cookies on a biligame crossDomain host;
-        # explicitly collect only normal Bilibili login cookie names from it.
+        # A callback can split fields across its query, Set-Cookie, and the
+        # next trusted redirect. A session cookie alone cannot complete login.
         for _ in range(4):
             link = handoff_url(link)
+            for key, value in parse_qsl(urlsplit(link).query):
+                self._set_cookie(key, value)
+            if LOGIN_COOKIES <= self._credentials().keys():
+                return
             try:
                 response = self.session.get(link, timeout=12, allow_redirects=False,
                                             headers={"Referer": PASSPORT + "/"})
@@ -324,36 +421,60 @@ class BiliClient:
             row = self.qr.get(identifier)
             require(row is not None, "qr_not_found", "二维码已失效，请重新生成", 404)
             if row["status"] == "confirmed":
+                if not self.cookie_file.exists():
+                    require(self.me()["logged_in"], "qr_verify_failed", "扫码后登录校验失败，请重新扫码", 502)
                 return {"status": "confirmed"}
             if time.monotonic() >= row["expires"]:
                 row["status"] = "expired"
+                row.pop("handoff", None)
             if row["status"] == "expired" or time.monotonic() - row["last_poll"] < 2:
                 return {"status": row["status"]}
             row["last_poll"] = time.monotonic()
-            result = self.request("/x/passport-login/web/qrcode/poll", {"qrcode_key": row["key"],
-                                  "source": "main-fe-header"}, passport=True)
-            code = result.get("code")
-            if code in (86101, 86090, 86038):
-                row["status"] = {86101: "waiting", 86090: "scanned", 86038: "expired"}[code]
-            elif code == 0:
-                direct_cookies = dict(self.last_response_cookies)
-                # Never mistake a previous account's still-valid cookies for
-                # credentials returned by this new phone authorization.
-                for cookie in list(self.session.cookies.jar):
-                    if cookie.name in COOKIE_NAMES:
-                        self.session.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
-                for name, value in direct_cookies.items():
+            # curl applies Set-Cookie directly to the jar, even if reading the poll
+            # response or the subsequent account verification fails.
+            previous = self._swap_auth_cookies(())
+            was_logged_in = self.verified_logged_in
+            try:
+                if "handoff" not in row:
+                    result = self.request("/x/passport-login/web/qrcode/poll", {"qrcode_key": row["key"],
+                                          "source": "main-fe-header"}, passport=True)
+                    code = result.get("code")
+                    if code in (86101, 86090, 86038):
+                        row["status"] = {86101: "waiting", 86090: "scanned", 86038: "expired"}[code]
+                        return {"status": row["status"]}
+                    require(code == 0, "qr_status_" + str(code), "B站扫码状态异常，请重新扫码", 502)
+                    row["handoff"] = {"cookies": dict(self.last_response_cookies), "url": result.get("url")}
+                self._swap_auth_cookies(())
+                handoff = row["handoff"]
+                for name, value in handoff["cookies"].items():
                     self._set_cookie(name, value)
-                if result.get("url"):
-                    self._capture_handoff(result["url"])
-                require(all(self.cookie(name) for name in ("SESSDATA", "bili_jct", "DedeUserID")),
-                        "qr_cookie_missing", "扫码返回的登录信息不完整，请重新扫码", 502)
-                require(self.me().get("logged_in"), "qr_verify_failed", "扫码后登录校验失败，请重新扫码", 502)
-                self._save()
+                if handoff["url"]:
+                    self._capture_handoff(handoff["url"])
+                credentials = self._credentials()
+                if not {"SESSDATA", "bili_jct"} <= credentials.keys():
+                    del row["handoff"]
+                    raise ApiError("qr_cookie_missing", "扫码返回的登录信息不完整，请重试或重新扫码", 502)
+                # A handoff ticket can be single-use. Retry verification/storage
+                # with these bounded, in-memory credentials until the QR expires.
+                row["handoff"] = {"cookies": credentials, "url": None}
+                account = self._account_profile()
+                require(account["logged_in"], "qr_verify_failed", "扫码后登录校验失败，请重新扫码", 502)
+                if not credentials.get("DedeUserID"):
+                    # This is the numeric identity, not an authenticator. Read
+                    # it only from nav verified with the isolated QR cookies.
+                    mid = account["mid"]
+                    require(type(mid) is int and 0 < mid <= 2**53 - 1,
+                            "qr_verify_failed", "B站未返回有效账号编号，请重新扫码", 502)
+                    self._set_cookie("DedeUserID", str(mid))
+                self._persist_verified(account["mid"], change_account=True)
+                self.verified_logged_in = True
                 self.cache.clear()
+                del row["handoff"]
                 row["status"], row["key"] = "confirmed", ""
-            else:
-                raise ApiError("qr_status_" + str(code), "B站扫码状态异常，请重新扫码", 502)
+            finally:
+                if row["status"] != "confirmed":
+                    self._swap_auth_cookies(previous)
+                    self.verified_logged_in = was_logged_in
             return {"status": row["status"]}
 
     def logout(self):

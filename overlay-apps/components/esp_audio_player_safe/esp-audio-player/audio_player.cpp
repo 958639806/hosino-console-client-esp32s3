@@ -39,7 +39,9 @@
 #include "audio_instance.h"
 
 #include "audio_wav.h"
+#ifdef CONFIG_AUDIO_PLAYER_ENABLE_MP3
 #include "audio_mp3.h"
+#endif
 
 static const char *TAG = "audio";
 
@@ -607,7 +609,7 @@ esp_err_t audio_instance_new(audio_instance_handle_t *h, audio_player_config_t *
     xSemaphoreGive(i->delete_gate);
 
     /** See https://github.com/ultraembedded/libhelix-mp3/blob/0a0e0673f82bc6804e5a3ddb15fb6efdcde747cd/testwrap/main.c#L74 */
-    i->output.samples_capacity = MAX_NCHAN * MAX_NGRAN * MAX_NSAMP;
+    i->output.samples_capacity = 2 * 1152; // PCM staging: stereo, up to 1152 samples/channel
     i->output.samples_capacity_max = i->output.samples_capacity * 2;
     i->output.samples = static_cast<uint8_t*>(malloc(i->output.samples_capacity_max));
     LOGI_1("samples_capacity %d bytes", i->output.samples_capacity_max);

@@ -52,9 +52,9 @@ int main(void) {
     const char *token="0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
     char line[1200];bili_provision_config_t config;
     assert(hosino_bili_config_load(&config)==ESP_OK&&!config.base[0]&&!config.token[0]);
-    make_line(line,"https://101.42.20.91/bili///",token);
+    make_line(line,"https://192.0.2.10/bili///",token);
     assert(bili_provision_parse(line,&config)==BILI_PROVISION_OK);
-    assert(!strcmp(config.base,"https://101.42.20.91/bili"));
+    assert(!strcmp(config.base,"https://192.0.2.10/bili"));
     assert(bili_provision_apply(line)==BILI_PROVISION_OK);
     assert(set_count==1&&commit_count==1&&task_count==2);
     assert(!strcmp(bili_provision_ack(BILI_PROVISION_OK),"BILI_CONFIG_OK"));

@@ -182,6 +182,7 @@ typedef struct {
      * FLV extractor leaves geometry/fps zero; real nonzero dimensions must
      * agree. Decoder output is checked before its output-block allocation. */
     uint16_t                            hosino_mjpeg_width, hosino_mjpeg_height, hosino_mjpeg_fps;
+    uint32_t                            hosino_pcm_sample_rate;  /*!< Expected managed FLV PCM16 mono Hz; zero selects 22050. */
 } esp_player_custom_elements_t;
 
 /**

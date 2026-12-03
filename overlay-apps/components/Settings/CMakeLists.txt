@@ -9,7 +9,7 @@ idf_component_register(
     REQUIRES hosino_ui_fonts brookesia_core esp32_s3_touch_amoled_2_16 driver esp_wifi lwip bsp_extra
              system_status storage_service esp_system esp_hw_support heap esp_timer
              ble_settings app_update esp_app_format spi_flash esp_psram bootloader_support esp_partition nvs_flash
-    PRIV_REQUIRES espressif__esp_lvgl_adapter
+    PRIV_REQUIRES espressif__esp_lvgl_adapter hosino_ui_motion hosino_chat_fonts
 )
 
 file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../brookesia_core/idf_component.yml"

@@ -176,7 +176,7 @@ int main(void){
 }
 '''
 pair = body("void HosinoConsole::renderPairing()")
-assert "hosino.ume.wiki/pair.html" in pair and "lv_font_montserrat_40" in pair
+assert "console.example.com/pair.html" in pair and "lv_font_montserrat_40" in pair
 assert "user_code" in pair and "verification_uri" not in pair
 assert not re.search(r"pollSecret|poll_secret|pair_id|pairId|device_token|bearer_token", source)
 assert "_client->cancelPairing()" in body("void HosinoConsole::cancelPairingUi()")

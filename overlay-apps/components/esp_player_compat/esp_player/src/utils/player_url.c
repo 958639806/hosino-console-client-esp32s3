@@ -31,6 +31,7 @@
 #include "player_internal.h"
 #include "player_submit_frame.h"
 #include "player_helper.h"
+#include "hosino_network_policy.h"
 #if CONFIG_ESP_PLAYER_ENABLE_AUDIO
 #include "player_adec_defaults_cfg.h"
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_AUDIO */
@@ -241,7 +242,7 @@ static esp_player_err_t player_url_parse(const char *url, player_url_parsed_t *o
     char *norm = NULL;
     esp_player_err_t ret = normalize_legacy_uri_dup(url, &norm);
     if (ret != ESP_PLAYER_ERR_OK) {
-        ESP_LOGE(ESP_PLAYER_TAG, "URI invalid: %s", url);
+        ESP_LOGE(ESP_PLAYER_TAG, "URI invalid: %s", hosino_media_log_uri(url));
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
 
@@ -284,7 +285,7 @@ static esp_player_err_t player_url_parse(const char *url, player_url_parsed_t *o
 
     esp_gmf_uri_t *uri = NULL;
     if (esp_gmf_uri_parse(norm, &uri) != 0) {
-        ESP_LOGE(ESP_PLAYER_TAG, "esp_gmf_uri_parse failed for \"%s\"", norm);
+        ESP_LOGE(ESP_PLAYER_TAG, "esp_gmf_uri_parse failed for \"%s\"", hosino_media_log_uri(norm));
         free(norm);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
@@ -368,8 +369,11 @@ static esp_player_err_t player_url_parse(const char *url, player_url_parsed_t *o
     esp_gmf_uri_free(uri);
     free(norm);
 
-    ESP_LOGI(ESP_PLAYER_TAG, "parsed scheme=%d path=\"%s\"",
-             (int)out->scheme, out->path ? out->path : "");
+    if (out->scheme == PLAYER_URL_SCHEME_FILE) {
+        ESP_LOGI(ESP_PLAYER_TAG, "parsed scheme=%d path=\"%s\"", (int)out->scheme, out->path ? out->path : "");
+    } else {
+        ESP_LOGI(ESP_PLAYER_TAG, "parsed network scheme=%d", (int)out->scheme);
+    }
     return ESP_PLAYER_ERR_OK;
 }
 
@@ -848,7 +852,7 @@ static esp_player_err_t player_frame_url_apply_dec_cfg(esp_player_stream_t *stre
 
     esp_gmf_uri_t *uri = NULL;
     if (esp_gmf_uri_parse(norm, &uri) != 0) {
-        ESP_LOGE(ESP_PLAYER_TAG, "esp_gmf_uri_parse failed for frame URL \"%s\"", norm);
+        ESP_LOGE(ESP_PLAYER_TAG, "esp_gmf_uri_parse failed for frame URL \"%s\"", hosino_media_log_uri(norm));
         free(norm);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }

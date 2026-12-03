@@ -13,6 +13,7 @@ idf_component_register(
         storage_service
         hosino_ui_fonts
         hosino_chat_fonts
+    PRIV_REQUIRES hosino_buttons fatfs esp32_s3_touch_amoled_2_16
 )
 
 set_source_files_properties(

@@ -176,6 +176,7 @@ public:
         _wifi_started.store(false);
         _wifi_event_connected.store(false);
         _wifi_reconnect_requested.store(false);
+        resetWifiRetry();
         _manual_wifi_configuration.store(false);
         _auto_reconnect_paused.store(false);
         _battery_error_streak = 0;
@@ -285,6 +286,7 @@ public:
 
         const bool was_enabled = _wifi_enabled.exchange(enabled);
         if (!enabled || !was_enabled) {
+            resetWifiRetry();
             _auto_reconnect_paused.store(false);
         }
         if (!enabled || !was_enabled) {
@@ -352,6 +354,7 @@ public:
         }
 
         _auto_reconnect_paused.store(false);
+        resetWifiRetry();
         portENTER_CRITICAL(&_snapshot_lock);
         _snapshot.wifi_reconnect_paused = false;
         portEXIT_CRITICAL(&_snapshot_lock);
@@ -373,6 +376,7 @@ public:
             return ESP_FAIL;
         }
         _auto_reconnect_paused.store(false);
+        resetWifiRetry();
         _wifi_reconnect_requested.store(true);
         return ESP_OK;
     }
@@ -432,7 +436,6 @@ private:
         void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data
     )
     {
-        (void)event_data;
         auto *monitor = static_cast<Monitor *>(arg);
         if (monitor == nullptr || !monitor->_running.load()) {
             return;
@@ -442,12 +445,9 @@ private:
             switch (event_id) {
             case WIFI_EVENT_STA_START:
                 monitor->_wifi_started.store(true);
-                if (monitor->_wifi_enabled.load() && !monitor->_auto_reconnect_paused.load()) {
-                    monitor->_wifi_reconnect_requested.store(true);
-                }
+                // applyWifiEnabledState already scheduled the first attempt.
                 break;
             case WIFI_EVENT_STA_CONNECTED:
-                monitor->_wifi_event_connected.store(true);
                 monitor->_wifi_reconnect_requested.store(false);
                 break;
             case WIFI_EVENT_STA_DISCONNECTED:
@@ -455,7 +455,11 @@ private:
                 if (monitor->_wifi_enabled.load() &&
                         !monitor->_auto_reconnect_paused.load() &&
                         !monitor->_manual_wifi_configuration.load()) {
-                    monitor->_wifi_reconnect_requested.store(true);
+                    auto *event = static_cast<const wifi_event_sta_disconnected_t *>(event_data);
+                    monitor->_wifi_disconnect_reason.store(event ? event->reason : 0);
+                    const unsigned delay_ms = monitor->scheduleWifiRetry();
+                    ESP_LOGW(TAG, "Wi-Fi link down: reason=%u rssi=%d retry_ms=%u",
+                             event ? event->reason : 0, event ? event->rssi : 0, delay_ms);
                 }
                 break;
             case WIFI_EVENT_STA_STOP:
@@ -471,6 +475,8 @@ private:
                 startTimeSyncOnce();
                 monitor->_wifi_event_connected.store(true);
                 monitor->_wifi_reconnect_requested.store(false);
+                monitor->resetWifiRetry();
+                ESP_LOGI(TAG, "Wi-Fi IPv4 ready");
             } else if (event_id == IP_EVENT_STA_LOST_IP) {
                 monitor->_wifi_event_connected.store(false);
             }
@@ -570,13 +576,11 @@ private:
 
                 serviceWifiReconnect();
 
+                next.wifi_disconnect_reason = _wifi_disconnect_reason.load();
+                next.wifi_connected = next.wifi_enabled && _wifi_event_connected.load();
                 wifi_ap_record_t access_point = {};
-                if (next.wifi_enabled && esp_wifi_sta_get_ap_info(&access_point) == ESP_OK) {
-                    next.wifi_connected = true;
+                if (next.wifi_connected && esp_wifi_sta_get_ap_info(&access_point) == ESP_OK) {
                     next.wifi_rssi = access_point.rssi;
-                    _wifi_event_connected.store(true);
-                } else if (next.wifi_enabled) {
-                    next.wifi_connected = _wifi_event_connected.load();
                 }
 
                 portENTER_CRITICAL(&_snapshot_lock);
@@ -864,11 +868,29 @@ private:
         return result;
     }
 
+    void resetWifiRetry()
+    {
+        _wifi_retry_count.store(0);
+        _wifi_retry_after.store(xTaskGetTickCount());
+        _wifi_disconnect_reason.store(0);
+    }
+
+    unsigned scheduleWifiRetry()
+    {
+        const unsigned step = std::min(_wifi_retry_count.load(), 4U);
+        const unsigned delay_ms = std::min(2000U << step, 30000U);
+        _wifi_retry_count.store(std::min(step + 1, 4U));
+        _wifi_retry_after.store(xTaskGetTickCount() + pdMS_TO_TICKS(delay_ms));
+        _wifi_reconnect_requested.store(true);
+        return delay_ms;
+    }
+
     void serviceWifiReconnect()
     {
         if (!_wifi_enabled.load() || !_wifi_started.load() ||
                 _auto_reconnect_paused.load() ||
-                _manual_wifi_configuration.load() ||
+                _manual_wifi_configuration.load() || !_wifi_reconnect_requested.load() ||
+                static_cast<int32_t>(xTaskGetTickCount() - _wifi_retry_after.load()) < 0 ||
                 !_wifi_reconnect_requested.exchange(false)) {
             return;
         }
@@ -884,7 +906,7 @@ private:
             _last_wifi_connect_error = result;
         }
         if (result != ESP_ERR_WIFI_SSID) {
-            _wifi_reconnect_requested.store(true);
+            scheduleWifiRetry();
         }
     }
 
@@ -960,6 +982,9 @@ private:
     std::atomic<bool> _wifi_started = false;
     std::atomic<bool> _wifi_event_connected = false;
     std::atomic<bool> _wifi_reconnect_requested = false;
+    std::atomic<unsigned> _wifi_retry_count{0};
+    std::atomic<TickType_t> _wifi_retry_after{0};
+    std::atomic<uint8_t> _wifi_disconnect_reason{0};
     std::atomic<bool> _manual_wifi_configuration = false;
     std::atomic<bool> _auto_reconnect_paused = false;
     uint32_t _refresh_period_ms = 1000;

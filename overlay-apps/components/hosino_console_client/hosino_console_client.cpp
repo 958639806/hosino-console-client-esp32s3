@@ -2,6 +2,7 @@
 #include "hosino_console_client.hpp"
 #include "console_protocol.h"
 #include "console_voice_wav.h"
+#include "console_wireguard.h"
 #include "bsp_board_extra.h"
 #include "hosino_console_auth_store.h"
 #include "hosino_console_device_store.h"
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <new>
 #include <climits>
 #include <strings.h>
@@ -24,14 +26,17 @@
 #include "freertos/semphr.h"
 #include "freertos/idf_additions.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
 
 namespace hosino_console {
 namespace {
 constexpr size_t kResponseLimit = HS_CONSOLE_RESPONSE_LIMIT_BYTES;
 constexpr size_t kTokenLimit = HS_CONSOLE_JSON_TOKEN_LIMIT;
 constexpr size_t kQueueLimit = 4;
-constexpr size_t kServerSessionPage = 200;
-constexpr char kBaseUrl[] = "https://hosino.ume.wiki";
+constexpr uint32_t kServerSessionPage = 200;
+static_assert(kServerSessionPage <= UINT8_MAX + 1, "Session match indices must fit in a byte");
+constexpr char kBaseUrl[] = "https://console.example.com";
+constexpr char kConsoleHost[] = "console.example.com";
 constexpr char kDashboardPrefix[] = "agent:main:dashboard:";
 const char *TAG = "hosino_console";
 portMUX_TYPE s_control_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -45,7 +50,8 @@ bool dashboard(const char *key) {
 bool explicit_post(CommandType t) {
     return t == CommandType::Login || t == CommandType::Logout || t == CommandType::Send ||
            t == CommandType::Abort || t == CommandType::CreateSession || t == CommandType::SearchMemory ||
-           t == CommandType::TranscribeMic || t == CommandType::SendQQ || t == CommandType::PairStart;
+           t == CommandType::TranscribeMic || t == CommandType::SendQQ || t == CommandType::PairStart ||
+           t == CommandType::TuneSession;
 }
 uint32_t number(const hs_json &j, int token, uint32_t fallback = 0) {
     double value;
@@ -57,8 +63,265 @@ bool field(const hs_json &j, int object, const char *name, char *out, size_t cap
 bool boolean(const hs_json &j, int object, const char *name, bool fallback = false) {
     bool value; return hs_json_bool(&j, hs_json_member(&j, object, name), &value) ? value : fallback;
 }
+uint8_t thinking_bit(const char *level) {
+    for (size_t i = 0; i < sizeof(kThinkingLevels) / sizeof(kThinkingLevels[0]); ++i)
+        if (!strcmp(kThinkingLevels[i], level)) return static_cast<uint8_t>(1u << i);
+    return 0;
+}
+uint8_t thinking_options(const hs_json &j, int item) {
+    const int array = hs_json_member(&j, item, "thinkingOptions");
+    const int first = array >= 0 && j.tokens[array].type == HS_JSON_ARRAY ? hs_json_first(&j, array) : -1;
+    // The web console offers the five standard levels when no options are sent.
+    if (first < 0) return 0x1f;
+    uint8_t options = 0;
+    for (int option = first; option >= 0; option = hs_json_next(&j, array, option)) {
+        char value[24]{};
+        if (hs_json_text(&j, option, value, sizeof(value), nullptr)) options |= thinking_bit(value);
+    }
+    return options;
+}
+bool model_ref(const hs_json &j, int object, const char *model_field, const char *provider_field,
+               char *out, size_t capacity) {
+    char model[kModelRefSize]{}, provider[48]{};
+    bool cut = false;
+    out[0] = 0;
+    if (!field(j, object, model_field, model, sizeof(model), &cut) || cut || !model[0]) return false;
+    field(j, object, provider_field, provider, sizeof(provider), &cut);
+    if (cut) return false;
+    const size_t prefix = strlen(provider);
+    const bool qualified = prefix && !strncmp(model, provider, prefix) && model[prefix] == '/';
+    const int length = prefix && !qualified ? snprintf(out, capacity, "%s/%s", provider, model)
+                                           : snprintf(out, capacity, "%s", model);
+    if (length >= 0 && static_cast<size_t>(length) < capacity) return true;
+    out[0] = 0;
+    return false;
+}
+bool alias_length_allowed(const char *value) {
+    unsigned characters = 0;
+    for (const char *p = value; *p; ++p) {
+        if ((static_cast<unsigned char>(*p) & 0xc0) != 0x80) ++characters;
+    }
+    return characters <= 40 && strlen(value) < sizeof(Session{}.name);
+}
 void append(char *out, size_t cap, const char *value) {
     const size_t used = strlen(out); if (used < cap) text(out + used, cap - used, value);
+}
+bool valid_history_cursor(const char *cursor) {
+    const size_t size = strnlen(cursor, kHistoryCursorSize);
+    if (!size || size == kHistoryCursorSize) return false;
+    char checked[kHistoryCursorSize];
+    if (hs_utf8_copy(checked, sizeof(checked), cursor, size) || strcmp(checked, cursor)) return false;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(cursor); *p; ++p)
+        if (*p < 0x20 || *p == 0x7f) return false;
+    return true;
+}
+bool normalize_chat_query(const char *input, char (&query)[kChatSearchQuerySize]) {
+    const size_t size = strnlen(input, sizeof(query));
+    if (!size || size == sizeof(query)) return false;
+    char checked[kChatSearchQuerySize];
+    if (hs_utf8_copy(checked, sizeof(checked), input, size) || strcmp(input, checked)) return false;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(input); *p; ++p)
+        if (*p < 0x20 || *p == 0x7f) return false;
+    const size_t start = strspn(input, " ");
+    size_t end = size;
+    while (end > start && input[end - 1] == ' ') --end;
+    if (start == end) return false;
+    memcpy(query, input + start, end - start);
+    query[end - start] = 0;
+    return true;
+}
+bool store_chat_matches(const hs_json &j, const char *session_key, const char *query, Snapshot &s) {
+    const int array = hs_json_member(&j, 0, "results");
+    if (array < 0 || j.tokens[array].type != HS_JSON_ARRAY) return false;
+    // Validate every returned recipient before publishing any preview.
+    for (int item = hs_json_first(&j, array); item >= 0; item = hs_json_next(&j, array, item)) {
+        const int key = hs_json_member(&j, item, "sessionKey");
+        char value[kSessionKeySize];
+        bool cut = false;
+        if (key < 0 || j.tokens[key].type != HS_JSON_STRING ||
+            !hs_json_text(&j, key, value, sizeof(value), &cut) || cut || strcmp(value, session_key)) return false;
+    }
+    hs_secure_zero(s.chat_matches, sizeof(s.chat_matches));
+    s.chat_match_count = 0;
+    int item = hs_json_first(&j, array);
+    for (; item >= 0 && s.chat_match_count < kChatMatchCount; item = hs_json_next(&j, array, item)) {
+        auto &match = s.chat_matches[s.chat_match_count++];
+        bool id_cut = false, snippet_cut = false;
+        if (!field(j, item, "messageId", match.id, sizeof(match.id), &id_cut) || id_cut) match.id[0] = 0;
+        field(j, item, "role", match.role, sizeof(match.role));
+        field(j, item, "senderName", match.sender, sizeof(match.sender));
+        const int snippet = hs_json_member(&j, item, "snippet");
+        if (snippet >= 0 && j.tokens[snippet].type == HS_JSON_STRING)
+            hs_json_text(&j, snippet, match.text, sizeof(match.text), &snippet_cut);
+        match.truncated = snippet_cut || boolean(j, item, "truncated");
+    }
+    s.chat_search_truncated = item >= 0 || boolean(j, 0, "truncated");
+    text(s.chat_search_query, sizeof(s.chat_search_query), query);
+    s.chat_search_available = true;
+    return true;
+}
+ChannelState channel_state(const hs_json &j, int item) {
+    bool flag;
+    if (hs_json_bool(&j, item, &flag)) return flag ? ChannelState::Online : ChannelState::Offline;
+    if (hs_json_bool(&j, hs_json_member(&j, item, "configured"), &flag) && !flag)
+        return ChannelState::Unconfigured;
+    if (hs_json_bool(&j, hs_json_member(&j, item, "enabled"), &flag) && !flag)
+        return ChannelState::Disabled;
+    char status[32];
+    if (!field(j, item, "status", status, sizeof(status)) || !status[0])
+        field(j, item, "state", status, sizeof(status));
+    const auto has_error = [&](const char *name) {
+        const int token = hs_json_member(&j, item, name);
+        if (token < 0) return false;
+        const auto &error = j.tokens[token];
+        bool reported;
+        return error.type == HS_JSON_OBJECT || (error.type == HS_JSON_STRING && error.end > error.start) ||
+               (hs_json_bool(&j, token, &reported) && reported);
+    };
+    if (has_error("lastError") || has_error("error") ||
+        !strcmp(status, "error") || !strcmp(status, "failed")) return ChannelState::Error;
+    if (hs_json_bool(&j, hs_json_member(&j, item, "connected"), &flag))
+        return flag ? ChannelState::Online : ChannelState::Offline;
+    if (!strcmp(status, "online") || !strcmp(status, "connected") || !strcmp(status, "ready"))
+        return ChannelState::Online;
+    if (!strcmp(status, "offline") || !strcmp(status, "disconnected") || !strcmp(status, "stopped"))
+        return ChannelState::Offline;
+    if (hs_json_bool(&j, hs_json_member(&j, item, "running"), &flag))
+        return flag ? ChannelState::Running : ChannelState::Offline;
+    if (!strcmp(status, "running") || !strcmp(status, "active")) return ChannelState::Running;
+    return ChannelState::Unknown;
+}
+bool store_channels(const hs_json &j, Snapshot &s) {
+    const int list = hs_json_member(&j, 0, "channels");
+    if (list < 0 || (j.tokens[list].type != HS_JSON_OBJECT && j.tokens[list].type != HS_JSON_ARRAY)) return false;
+    const bool map = j.tokens[list].type == HS_JSON_OBJECT;
+    const int labels = hs_json_member(&j, 0, "channelLabels");
+    const uint32_t end = j.tokens[list].next;
+    hs_secure_zero(s.channels, sizeof(s.channels));
+    s.channel_count = 0;
+    s.channels_truncated = false;
+    for (uint32_t index = static_cast<uint32_t>(list) + 1; index < end;) {
+        const int item = static_cast<int>(index) + (map ? 1 : 0);
+        if (static_cast<uint32_t>(item) >= end) break;
+        char name[72], id[72];
+        bool cut = false;
+        const bool known = map ? hs_json_text(&j, static_cast<int>(index), id, sizeof(id), &cut)
+                               : field(j, item, "id", id, sizeof(id), &cut);
+        index = j.tokens[item].next;
+        if (!known || cut || !id[0]) continue;
+        if (s.channel_count == kChannelStatusCount) { s.channels_truncated = true; break; }
+        if ((!field(j, labels, id, name, sizeof(name)) || !name[0]) &&
+            (!field(j, item, "label", name, sizeof(name)) || !name[0])) text(name, sizeof(name), id);
+        auto &channel = s.channels[s.channel_count++];
+        text(channel.label, sizeof(channel.label), name);
+        channel.state = channel_state(j, item);
+    }
+    s.channels_available = true;
+    return true;
+}
+bool store_session_groups(const hs_json &j, Snapshot &s) {
+    const int list = hs_json_member(&j, 0, "groups");
+    if (list < 0 || j.tokens[list].type != HS_JSON_ARRAY) return false;
+    hs_secure_zero(s.groups, sizeof(s.groups));
+    s.group_count = 0;
+    s.groups_truncated = false;
+    for (int item = hs_json_first(&j, list); item >= 0; item = hs_json_next(&j, list, item)) {
+        if (j.tokens[item].type != HS_JSON_OBJECT) continue;
+        if (s.group_count == kSessionGroupCount) { s.groups_truncated = true; break; }
+        auto &group = s.groups[s.group_count++];
+        if (!field(j, item, "name", group.name, sizeof(group.name)) || !group.name[0])
+            text(group.name, sizeof(group.name), "未命名分组");
+        const int keys = hs_json_member(&j, item, "sessionKeys");
+        group.count_known = keys >= 0 && j.tokens[keys].type == HS_JSON_ARRAY;
+        if (!group.count_known) continue;
+        for (int key = hs_json_first(&j, keys); key >= 0; key = hs_json_next(&j, keys, key)) {
+            if (j.tokens[key].type != HS_JSON_STRING) { group.count_known = false; break; }
+            ++group.session_count;
+        }
+    }
+    s.groups_available = true;
+    return true;
+}
+void store_gateway_health(const hs_json &j, Snapshot &s) {
+    const int health = hs_json_member(&j, 0, "health");
+    s.gateway_healthy = false;
+    s.gateway_health_known = hs_json_bool(&j, hs_json_member(&j, health, "ok"), &s.gateway_healthy);
+    struct VersionField { const char *object; const char *member; };
+    constexpr VersionField fields[] = {{"server", "version"}, {"status", "runtimeVersion"}, {"info", "version"}};
+    hs_secure_zero(s.gateway_version, sizeof(s.gateway_version));
+    for (const auto &field : fields) {
+        const int object = hs_json_member(&j, 0, field.object);
+        const int value = hs_json_member(&j, object, field.member);
+        if (value < 0 || j.tokens[value].type != HS_JSON_STRING) continue;
+        char version[sizeof(s.gateway_version)];
+        bool cut = false;
+        if (hs_json_text(&j, value, version, sizeof(version), &cut) && !cut && version[0]) {
+            text(s.gateway_version, sizeof(s.gateway_version), version);
+            break;
+        }
+    }
+}
+void store_feature_flags(const hs_json &j, Snapshot &s) {
+    constexpr const char *names[] = {"qqSend", "mediaProxy", "chatRecall", "chatRegenerate",
+                                     "pluginToggle", "skillToggle", "secretWrite", "quiet"};
+    static_assert(sizeof(names) / sizeof(names[0]) == static_cast<unsigned>(FeatureFlag::Count));
+    for (unsigned i = 0; i < static_cast<unsigned>(FeatureFlag::Count); ++i) {
+        bool value;
+        s.feature_states[i] = !hs_json_bool(&j, hs_json_member(&j, 0, names[i]), &value) ? FeatureState::Unknown :
+            value ? FeatureState::Enabled : FeatureState::Disabled;
+    }
+}
+bool read_history_cursor(const hs_json &j, char *cursor) {
+    cursor[0] = 0;
+    const int token = hs_json_member(&j, 0, "nextBefore");
+    if (token < 0 || j.tokens[token].type == HS_JSON_NULL) return true;
+    const auto type = j.tokens[token].type;
+    bool cut = false;
+    if ((type != HS_JSON_STRING && type != HS_JSON_NUMBER) ||
+        !hs_json_text(&j, token, cursor, kHistoryCursorSize, &cut) || cut || !valid_history_cursor(cursor)) return false;
+    return type == HS_JSON_STRING || strspn(cursor, "0123456789") == strlen(cursor);
+}
+uint8_t prepend_older_history(Snapshot &s, Message *page, size_t page_count) {
+    size_t added = 0;
+    for (size_t i = 0; i < page_count; ++i) {
+        const auto &message = page[i];
+        const auto same_id = [&](const Message &previous) { return !strcmp(previous.id, message.id); };
+        if (message.id[0] && (std::any_of(s.messages, s.messages + s.message_count, same_id) ||
+                            std::any_of(page, page + added, same_id))) continue;
+        if (added != i) page[added] = message;
+        ++added;
+    }
+    const size_t keep = std::min(static_cast<size_t>(s.message_count), kMessageCount - added);
+    if (added) {
+        memmove(s.messages + added, s.messages, keep * sizeof(Message));
+        memcpy(s.messages, page, added * sizeof(Message));
+        s.message_count = static_cast<uint8_t>(keep + added);
+    }
+    return static_cast<uint8_t>(added);
+}
+bool sessions_filtered(SessionFilter filter, const char *query) {
+    return filter != SessionFilter::All || query[0];
+}
+char fold_ascii(char c) {
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+bool contains_folded(const char *value, const char *query) {
+    // Valid UTF-8 query bytes can only start at a code point boundary. Fold
+    // ASCII case while leaving every byte of Chinese and other text intact.
+    for (const char *start = value; *start; ++start) {
+        size_t i = 0;
+        while (query[i] && start[i] && fold_ascii(start[i]) == fold_ascii(query[i])) ++i;
+        if (!query[i]) return true;
+    }
+    return false;
+}
+bool session_matches(const Session &session, SessionFilter filter, const char *query) {
+    if (!session.key[0]) return false;
+    const bool qq = !strcmp(session.channel, "qqbot");
+    if ((filter == SessionFilter::QQ && !qq) || (filter == SessionFilter::Other && qq) ||
+        (filter == SessionFilter::Active && !session.active)) return false;
+    return !query[0] || contains_folded(session.name, query) || contains_folded(session.channel, query) ||
+           contains_folded(session.key, query);
 }
 void clear_private(Snapshot &s) {
     const uint32_t revision = s.revision;
@@ -70,6 +333,7 @@ void clear_private(Snapshot &s) {
 } // namespace
 
 struct Client::Impl {
+    bool voice_input_only = false;
     struct Queued { Command command; uint32_t generation; uint32_t voice_serial; uint32_t auth_epoch; char logout_cookie[65]; };
     struct Response {
         Impl *owner;
@@ -86,6 +350,8 @@ struct Client::Impl {
     } response{};
 
     Snapshot *working = nullptr, *published = nullptr;
+    Preview preview{};
+    uint32_t preview_request=0, preview_generation=0;
     Session *session_cache = nullptr;
     uint32_t cached_page = 0, cached_count = 0, cached_total = 0;
     bool cache_valid = false;
@@ -129,9 +395,11 @@ struct Client::Impl {
     int64_t pair_expires = 0, pair_next = 0;
     uint32_t pair_interval = 3;
     uint32_t device_store_retry_ms = 3000;
-    char request[8192]{}, quoted[6144]{}, quoted_key[1536]{}, path[1024]{};
+    char request[8192]{}, quoted[6144]{}, quoted_key[1536]{}, path[1280]{};
+    Message history_page[kHistoryPageSize]{}; // Scratch lives in the PSRAM-owned worker.
     char uncertain_key[kSessionKeySize]{};
     int64_t next_history = 0, next_sessions = 0, next_me = 0, retry_reads_at = 0;
+    bool restore_latest_due = false;
     uint32_t read_backoff_ms = 1000;
 
     bool current(uint32_t g) {
@@ -220,7 +488,7 @@ struct Client::Impl {
         working->generation = g; working->revision = ++revision; working->foreground = true;
         working->pairing_state = pair_state;
         text(working->user_code, sizeof(working->user_code), pair_user_code);
-        text(working->verification_uri, sizeof(working->verification_uri), "https://hosino.ume.wiki/pair.html");
+        text(working->verification_uri, sizeof(working->verification_uri), "https://console.example.com/pair.html");
         working->pair_remaining_sec = pair_expires > esp_timer_get_time() ? static_cast<uint32_t>((pair_expires - esp_timer_get_time() + 999999) / 1000000) : 0;
         working->device_authenticated = device_mode && device_ready && working->authed;
         working->device_saved = device_saved;
@@ -266,8 +534,7 @@ struct Client::Impl {
         portEXIT_CRITICAL(&s_control_mux);
         if (forget_saved) hs_auth_store_forget(saved_epoch);
         clear_private(*working); hs_secure_zero(uncertain_key, sizeof(uncertain_key));
-        if (session_cache) hs_secure_zero(session_cache, kServerSessionPage * sizeof(Session));
-        cache_valid = false;
+        clear_session_cache();
         return true;
     }
     static esp_err_t http_event(esp_http_client_event_t *event) {
@@ -309,7 +576,7 @@ struct Client::Impl {
     bool call(const char *route, bool post, const char *payload, uint32_t g, hs_json &json,
               const char *override_cookie = nullptr, const void *binary = nullptr,
               size_t binary_bytes = 0, const char *content_type = "application/json",
-              uint32_t timeout_ms = 0, bool voice_request = false) {
+              uint32_t timeout_ms = 0, bool voice_request = false, bool image = false) {
         json = {};
         if (body) hs_secure_zero(body, response.size + 1);
         response = {}; response.owner = this; response.generation = g; response.voice_request = voice_request;
@@ -321,6 +588,37 @@ struct Client::Impl {
         if (binary_bytes > INT_MAX || (binary_bytes && !binary)) {
             response.error = ESP_ERR_INVALID_SIZE; set_status("上传数据无效", response.error); return false;
         }
+        if (!route || strncmp(route, "/api/", 5)) {
+            response.error = ESP_ERR_INVALID_ARG; set_status("接口路径无效", response.error); return false;
+        }
+        struct RequestContext {
+            Impl *owner;
+            uint32_t generation;
+            bool voice;
+        } context{this, g, voice_request};
+        const auto request_active = [](void *arg) {
+            auto &request = *static_cast<RequestContext *>(arg);
+            return request.owner->current(request.generation) &&
+                   (!request.voice || request.owner->voice_current(request.generation));
+        };
+        WireGuardRoute wg{};
+        const esp_err_t transport = prepare_wireguard(wg, response.deadline, request_active, &context);
+        if (!request_active(&context)) {
+            response.cancelled = true;
+            response.error = ESP_ERR_INVALID_STATE;
+            return false;
+        }
+        const bool tunnel = transport == ESP_OK;
+        if (!tunnel && transport != ESP_ERR_NVS_NOT_FOUND) {
+            response.error = transport;
+            working->http_status = 0;
+            const char *message = "控制台 UDP 隧道不可用，请检查 Wi-Fi 和系统时间";
+            if (transport == ESP_ERR_TIMEOUT) message = "控制台 UDP 握手超时";
+            if (transport == ESP_ERR_INVALID_VERSION) message = "控制台 UDP 配置已更改，请重启设备";
+            set_status(message, transport, "wireguard_unavailable");
+            retry_reads_at = esp_timer_get_time() + 5000000;
+            return false;
+        }
         if (!ensure_transport_buffers()) {
             response.error = ESP_ERR_NO_MEM;
             working->http_status = 0;
@@ -328,9 +626,10 @@ struct Client::Impl {
             retry_reads_at = esp_timer_get_time() + 5000000;
             return false;
         }
-        char url[1200], cookie_header[80]{}, authorization[140]{};
-        const int n = snprintf(url, sizeof(url), "%s%s", kBaseUrl, route);
-        if (n < 0 || static_cast<size_t>(n) >= sizeof(url) || strncmp(route, "/api/", 5)) {
+        char url[sizeof(path) + sizeof(kBaseUrl)], cookie_header[80]{}, authorization[140]{};
+        const int n = tunnel ? snprintf(url, sizeof(url), "https://%s%s", wg.target, route) :
+                               snprintf(url, sizeof(url), "%s%s", kBaseUrl, route);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(url)) {
             response.error = ESP_ERR_INVALID_ARG; set_status("接口路径无效", response.error); return false;
         }
         if (override_cookie) { if (*override_cookie) snprintf(cookie_header, sizeof(cookie_header), "hs_sid=%s", override_cookie); }
@@ -346,13 +645,25 @@ struct Client::Impl {
         cfg.url = url; cfg.method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET;
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
         cfg.skip_cert_common_name_check = false;
+        if (tunnel) {
+            cfg.common_name = kConsoleHost;
+            cfg.if_name = &wg.interface;
+        }
         cfg.disable_auto_redirect = true;
         cfg.timeout_ms = 1000; cfg.is_async = true;
         cfg.buffer_size = 2048; cfg.buffer_size_tx = 2048;
         cfg.event_handler = http_event; cfg.user_data = &response;
         esp_http_client_handle_t http = esp_http_client_init(&cfg);
         if (!http) { hs_secure_zero(cookie_header, sizeof(cookie_header)); hs_secure_zero(authorization, sizeof(authorization)); response.error = ESP_ERR_NO_MEM; set_status("网络内存不足", response.error); return false; }
-        esp_http_client_set_header(http, "Accept", "application/json");
+        if (tunnel && esp_http_client_set_header(http, "Host", kConsoleHost) != ESP_OK) {
+            esp_http_client_cleanup(http);
+            hs_secure_zero(cookie_header, sizeof(cookie_header));
+            hs_secure_zero(authorization, sizeof(authorization));
+            response.error = ESP_ERR_NO_MEM;
+            set_status("控制台连接内存不足", response.error);
+            return false;
+        }
+        esp_http_client_set_header(http, "Accept", image ? "application/octet-stream" : "application/json");
         esp_http_client_set_header(http, "User-Agent", "Hosino-ESP32/1");
         if (cookie_header[0]) esp_http_client_set_header(http, "Cookie", cookie_header);
         if (authorization[0]) esp_http_client_set_header(http, "Authorization", authorization);
@@ -427,6 +738,7 @@ struct Client::Impl {
             }
             return false;
         }
+        if(image && !response.json_type)return true;
         if (!json.count || json.tokens[0].type != HS_JSON_OBJECT) {
             set_status("响应格式无效或内容过多", ESP_ERR_INVALID_RESPONSE, "invalid_json"); return false;
         }
@@ -451,6 +763,10 @@ struct Client::Impl {
     // Only the worker calls these after call() has closed its HTTP handle, or
     // before creating the next handle. Snapshots contain copies, not pointers
     // into these buffers. No GUI thread can read/write/free them.
+    void clear_session_cache() {
+        if (session_cache) hs_secure_zero(session_cache, kServerSessionPage * sizeof(Session));
+        cache_valid = false; cached_count = cached_total = 0;
+    }
     void release_transport_buffers(bool log_release = false) {
         size_t released_bytes = 0;
         if (body) {
@@ -461,12 +777,22 @@ struct Client::Impl {
             released_bytes += kTokenLimit * sizeof(hs_json_token);
             heap_caps_free(tokens); tokens = nullptr;
         }
+        clear_session_cache();
         if (session_cache) {
             released_bytes += kServerSessionPage * sizeof(Session);
-            hs_secure_zero(session_cache, kServerSessionPage * sizeof(Session));
             heap_caps_free(session_cache); session_cache = nullptr;
         }
-        response.size = 0; cache_valid = false; cached_count = cached_total = 0;
+        if (log_release && publish_lock) {
+            // An image can finish just as the reader leaves the foreground.
+            // The worker owns it only until the UI takes it under this lock.
+            xSemaphoreTake(publish_lock, portMAX_DELAY);
+            released_bytes += size_t(preview.width) * preview.height * sizeof(uint16_t);
+            heap_caps_free(preview.pixels);
+            preview = {};
+            preview_request = 0;
+            xSemaphoreGive(publish_lock);
+        }
+        response.size = 0;
         if (log_release && released_bytes) {
             ESP_LOGI(TAG, "Background buffers released=%u PSRAM free=%u largest=%u",
                      static_cast<unsigned>(released_bytes),
@@ -552,6 +878,7 @@ struct Client::Impl {
             const bool activated = d >= 0 && boolean(j, d, "activated");
             working->auth_known = true; working->authed = authed && !strcmp(kind, "device") && activated;
             working->is_owner = false; device_ready = working->authed;
+            working->session_tune_available = device_ready && boolean(j, 0, "sessionTune");
             if (d >= 0) { field(j, d, "id", device_id, sizeof(device_id)); field(j, d, "name", device_label, sizeof(device_label)); }
             if (!device_ready) {
                 if (device_record.pending_ack) pair_state = PairState::Activating;
@@ -564,6 +891,7 @@ struct Client::Impl {
         else if (!finish_cookie_validation(g)) return false;
         verify_restored = false;
         working->auth_known = true; working->authed = authed; working->is_owner = owner;
+        working->session_tune_available = authed && owner;
         set_status(authed ? "已登录" : "请登录星野控制台"); next_me = esp_timer_get_time() + 60000000;
         return true;
     }
@@ -571,6 +899,7 @@ struct Client::Impl {
         hs_json j{};
         if (call("/api/features", false, nullptr, g, j)) {
             working->features_available = true; working->quiet = boolean(j, 0, "quiet");
+            store_feature_flags(j, *working);
             qq_send_enabled = boolean(j, 0, "qqSend");
             field(j, 0, "quietUntil", working->quiet_until, sizeof(working->quiet_until));
         } else { working->features_available = false; qq_send_enabled = false; }
@@ -580,43 +909,90 @@ struct Client::Impl {
         if (!call("/api/console-features", false, nullptr, g, j) && response.status == 404 && features_ok)
             set_status("基础功能可用，扩展能力清单不可用");
     }
-    void read_sessions(uint32_t offset, uint32_t g) {
-        next_sessions = esp_timer_get_time() + 60000000;
-        const uint32_t page = offset / kServerSessionPage * kServerSessionPage;
-        if (cache_valid && cached_page == page && offset != working->session_offset) {
-            show_session_page(offset); set_status("会话列表已更新"); return;
+    void selected_properties(const Session &session) {
+        text(working->selected_name, sizeof(working->selected_name), session.name);
+        text(working->selected_model, sizeof(working->selected_model), session.model);
+        text(working->selected_thinking, sizeof(working->selected_thinking), session.thinking);
+        working->selected_thinking_options = session.thinking_options;
+        working->selected_model_locked = session.model_locked;
+        working->selected_active = session.active;
+    }
+    void read_sessions(const Command &command, uint32_t g) {
+        char query[kSessionQuerySize]{};
+        text(query, sizeof(query), command.text);
+        const auto filter = command.session_filter;
+        const uint32_t offset = command.offset;
+        const uint32_t page = sessions_filtered(filter, query) ? command.session_batch_offset :
+                              offset / kServerSessionPage * kServerSessionPage;
+        const bool view_changed = offset != working->session_offset || filter != working->session_filter ||
+                                  strcmp(query, working->session_query);
+        if (cache_valid && cached_page == page && view_changed) {
+            show_session_page(offset, filter, query);
+            working->http_status = 0;
+            set_status("会话列表已更新");
+            return;
         }
+        next_sessions = esp_timer_get_time() + 60000000;
+        // Query and filter stay in the PSRAM session cache on this device.
         hs_json j{}; snprintf(path, sizeof(path), "/api/sessions?offset=%u", static_cast<unsigned>(page));
         if (!call(path, false, nullptr, g, j)) return;
         const int array = hs_json_member(&j, 0, "sessions");
         if (array < 0 || j.tokens[array].type != HS_JSON_ARRAY) { set_status("会话列表格式暂不支持", ESP_ERR_INVALID_RESPONSE); return; }
         hs_secure_zero(session_cache, kServerSessionPage * sizeof(Session));
         cached_page = page; cached_total = number(j, hs_json_member(&j, 0, "totalCount")); cached_count = 0;
-        unsigned received = 0;
+        uint32_t received = 0;
         for (int item = hs_json_first(&j, array); item >= 0; item = hs_json_next(&j, array, item)) {
             ++received; char key[kSessionKeySize]; bool cut = false;
             if (!field(j, item, "key", key, sizeof(key), &cut) || cut || !key[0]) continue;
             if (working->selected && !strcmp(key, working->selected_key)) working->selected_active = boolean(j, item, "hasActiveRun");
             if (received > kServerSessionPage) continue;
             Session &s = session_cache[received - 1]; text(s.key, sizeof(s.key), key);
-            if (!field(j, item, "displayName", s.name, sizeof(s.name)) || !s.name[0])
-                if (!field(j, item, "alias", s.name, sizeof(s.name)) || !s.name[0]) text(s.name, sizeof(s.name), "未命名会话");
+            if ((!field(j, item, "alias", s.name, sizeof(s.name)) || !s.name[0]) &&
+                (!field(j, item, "label", s.name, sizeof(s.name)) || !s.name[0]) &&
+                (!field(j, item, "displayName", s.name, sizeof(s.name)) || !s.name[0]))
+                text(s.name, sizeof(s.name), "未命名会话");
             if (!field(j, item, "channel", s.channel, sizeof(s.channel))) text(s.channel, sizeof(s.channel), "未知");
-            field(j, item, "model", s.model, sizeof(s.model)); s.active = boolean(j, item, "hasActiveRun");
+            model_ref(j, item, "model", "modelProvider", s.model, sizeof(s.model));
+            if (!field(j, item, "thinkingLevel", s.thinking, sizeof(s.thinking)) || !s.thinking[0])
+                field(j, item, "thinkingDefault", s.thinking, sizeof(s.thinking));
+            s.thinking_options = thinking_options(j, item);
+            s.model_locked = boolean(j, item, "modelSelectionLocked");
+            s.active = boolean(j, item, "hasActiveRun");
+            if (working->selected && !strcmp(s.key, working->selected_key)) selected_properties(s);
         }
-        cached_count = std::min(received, static_cast<unsigned>(kServerSessionPage)); cache_valid = true;
-        show_session_page(offset);
+        cached_count = std::min(received, kServerSessionPage); cache_valid = true;
+        show_session_page(offset, filter, query);
         next_sessions = esp_timer_get_time() + 60000000;
     }
-    void show_session_page(uint32_t offset) {
-        hs_secure_zero(working->sessions, sizeof(working->sessions)); working->session_count = 0;
-        working->session_offset = offset; working->session_total = cached_total;
-        const uint32_t start = offset - cached_page;
-        for (uint32_t i = start; i < cached_count && i < start + kSessionCount; ++i) {
-            if (session_cache[i].key[0]) working->sessions[working->session_count++] = session_cache[i];
+    void show_session_page(uint32_t offset, SessionFilter filter, const char *query) {
+        hs_secure_zero(working->sessions, sizeof(working->sessions));
+        working->session_count = 0;
+        working->session_filter = filter;
+        working->session_batch_offset = cached_page;
+        hs_secure_zero(working->session_query, sizeof(working->session_query));
+        text(working->session_query, sizeof(working->session_query), query);
+        uint32_t total = cached_total;
+        if (sessions_filtered(filter, query)) {
+            uint8_t matches[kServerSessionPage];
+            total = 0;
+            for (uint32_t i = 0; i < cached_count; ++i) {
+                if (session_matches(session_cache[i], filter, query)) matches[total++] = static_cast<uint8_t>(i);
+            }
+            // New server results can shrink the current filtered view.
+            if (offset >= total) offset = total ? (total - 1) / kSessionCount * kSessionCount : 0;
+            for (uint32_t i = offset; i < total && i < offset + kSessionCount; ++i) {
+                working->sessions[working->session_count++] = session_cache[matches[i]];
+            }
+        } else {
+            const uint32_t start = offset - cached_page;
+            for (uint32_t i = start; i < cached_count && i < start + kSessionCount; ++i) {
+                if (session_cache[i].key[0]) working->sessions[working->session_count++] = session_cache[i];
+            }
         }
+        working->session_offset = offset;
+        working->session_total = total;
         working->sessions_available = true;
-        working->sessions_have_more = static_cast<uint64_t>(offset) + kSessionCount < cached_total;
+        working->sessions_have_more = static_cast<uint64_t>(offset) + kSessionCount < total;
     }
     void read_usage(const hs_json &j) {
         working->usage[0] = 0;
@@ -646,7 +1022,310 @@ struct Client::Impl {
         if (!count) text(working->usage, sizeof(working->usage), "暂无供应商用量信息");
         working->usage_available = true;
     }
+    static bool read_uint_count(const hs_json &j, int object, const char *field_name, uint64_t &count) {
+        double value;
+        if (!hs_json_number(&j, hs_json_member(&j, object, field_name), &value) || value < 0 ||
+            value > 9007199254740991.0) return false; // Exact integer range of a JSON number from the gateway.
+        count = static_cast<uint64_t>(value);
+        return static_cast<double>(count) == value;
+    }
+    static void format_usage_cost(char *out, size_t capacity, const hs_json &j, int object) {
+        double cost;
+        if (!hs_json_number(&j, hs_json_member(&j, object, "totalCost"), &cost) || cost < 0) {
+            text(out, capacity, "不可用");
+        } else if (cost > 0 && cost < 0.000001) {
+            text(out, capacity, "< USD 0.000001");
+        } else if (cost >= 1000000000.0) {
+            snprintf(out, capacity, "USD %.8g", cost);
+        } else {
+            snprintf(out, capacity, "USD %.*f", cost == 0 || cost >= 0.01 ? 2 : 6, cost == 0 ? 0.0 : cost);
+        }
+    }
+    static void format_usage_tokens(char *out, size_t capacity, const hs_json &j, int object) {
+        uint64_t count;
+        if (read_uint_count(j, object, "totalTokens", count)) {
+            snprintf(out, capacity, "%llu tokens", static_cast<unsigned long long>(count));
+        } else {
+            text(out, capacity, "不可用");
+        }
+    }
+    void read_usage_cost(const hs_json &j, uint32_t days) {
+        const int totals = hs_json_member(&j, 0, "totals");
+        if (totals < 0 || j.tokens[totals].type != HS_JSON_OBJECT) {
+            set_status("费用统计格式暂不支持", ESP_ERR_INVALID_RESPONSE);
+            return;
+        }
+        char *out = working->usage_cost;
+        const size_t capacity = sizeof(working->usage_cost);
+        char cost[42], tokens[40], line[128];
+        format_usage_cost(cost, sizeof(cost), j, totals);
+        format_usage_tokens(tokens, sizeof(tokens), j, totals);
+        snprintf(out, capacity, "已统计费用：%s\n总用量：%s\n", cost, tokens);
+        uint64_t missing;
+        if (!read_uint_count(j, totals, "missingCostEntries", missing)) {
+            append(out, capacity, "未计价记录数不可用\n");
+        } else if (missing) {
+            snprintf(line, sizeof(line), "未计价记录：%llu\n", static_cast<unsigned long long>(missing));
+            append(out, capacity, line);
+        }
+        char cache_status[24]{};
+        const int cache = hs_json_member(&j, 0, "cacheStatus");
+        if (field(j, cache, "status", cache_status, sizeof(cache_status)) && cache_status[0] &&
+            strcmp(cache_status, "fresh")) {
+            append(out, capacity, "统计可能尚未完整\n");
+        }
+
+        // The gateway emits chronological daily rows. Show the last seven
+        // dated records regardless of the requested summary range.
+        constexpr unsigned kRecentUsageDays = 7;
+        int recent[kRecentUsageDays];
+        char dates[kRecentUsageDays][11];
+        unsigned found = 0;
+        const int daily = hs_json_member(&j, 0, "daily");
+        if (daily >= 0 && j.tokens[daily].type == HS_JSON_ARRAY) {
+            for (int item = hs_json_first(&j, daily); item >= 0; item = hs_json_next(&j, daily, item)) {
+                char date[11];
+                bool cut = false;
+                if (!field(j, item, "date", date, sizeof(date), &cut) || cut || strlen(date) != 10 ||
+                    strspn(date, "0123456789") != 4 || date[4] != '-' ||
+                    strspn(date + 5, "0123456789") != 2 || date[7] != '-' ||
+                    strspn(date + 8, "0123456789") != 2) continue;
+                const unsigned slot = found++ % kRecentUsageDays;
+                recent[slot] = item;
+                memcpy(dates[slot], date, sizeof(date));
+            }
+        }
+        if (found) {
+            append(out, capacity, "\n最近统计日\n");
+            for (unsigned i = found - std::min(found, kRecentUsageDays); i < found; ++i) {
+                const unsigned slot = i % kRecentUsageDays;
+                format_usage_cost(cost, sizeof(cost), j, recent[slot]);
+                format_usage_tokens(tokens, sizeof(tokens), j, recent[slot]);
+                snprintf(line, sizeof(line), "%s  %s  %s\n", dates[slot], cost, tokens);
+                append(out, capacity, line);
+            }
+        }
+        working->usage_cost_days = static_cast<uint16_t>(days);
+        working->usage_cost_available = true;
+    }
+    static bool cron_time(const hs_json &j, int object, const char *key, char *out, size_t capacity) {
+        double timestamp_ms;
+        if (!hs_json_number(&j, hs_json_member(&j, object, key), &timestamp_ms) ||
+            timestamp_ms <= 0 || timestamp_ms >= 253402300800000.0) return false;
+        const time_t timestamp = static_cast<time_t>(timestamp_ms / 1000.0);
+        struct tm clock{};
+        return localtime_r(&timestamp, &clock) && strftime(out, capacity, "%m-%d %H:%M", &clock);
+    }
+    void read_cron_status(const hs_json &j) {
+        bool enabled;
+        if (!hs_json_bool(&j, hs_json_member(&j, 0, "enabled"), &enabled)) {
+            set_status("定时任务状态格式暂不支持", ESP_ERR_INVALID_RESPONSE);
+            return;
+        }
+        char *out = working->cron;
+        const size_t capacity = sizeof(working->cron);
+        text(out, capacity, enabled ? "调度：已启用\n" : "调度：已停用\n");
+        bool triggers;
+        if (hs_json_bool(&j, hs_json_member(&j, 0, "triggersEnabled"), &triggers)) {
+            append(out, capacity, triggers ? "触发器：已启用\n" : "触发器：已停用\n");
+        }
+        double jobs;
+        if (hs_json_number(&j, hs_json_member(&j, 0, "jobs"), &jobs) && jobs >= 0 && jobs <= UINT32_MAX &&
+            jobs == static_cast<uint32_t>(jobs)) {
+            char line[48];
+            snprintf(line, sizeof(line), "任务数：%lu\n", static_cast<unsigned long>(jobs));
+            append(out, capacity, line);
+        }
+        const int wake = hs_json_member(&j, 0, "nextWakeAtMs");
+        char time_text[32];
+        if (cron_time(j, 0, "nextWakeAtMs", time_text, sizeof(time_text))) {
+            append(out, capacity, "下次唤醒：");
+            append(out, capacity, time_text);
+        } else if (wake >= 0 && j.tokens[wake].type == HS_JSON_NULL) {
+            append(out, capacity, "下次唤醒：暂无");
+        }
+        working->cron_available = true;
+    }
+    static void read_cron_schedule(const hs_json &j, int item, CronItem &out) {
+        const int schedule = hs_json_member(&j, item, "schedule");
+        char kind[16]{};
+        if (!field(j, schedule, "kind", kind, sizeof(kind))) field(j, item, "scheduleKind", kind, sizeof(kind));
+        if (!strcmp(kind, "cron")) {
+            text(out.schedule, sizeof(out.schedule), "Cron");
+            char expression[64]{};
+            if (field(j, schedule, "expr", expression, sizeof(expression)) && expression[0]) {
+                snprintf(out.schedule, sizeof(out.schedule), "Cron %s", expression);
+            }
+            char timezone[40]{};
+            if (field(j, schedule, "tz", timezone, sizeof(timezone)) && timezone[0]) {
+                append(out.schedule, sizeof(out.schedule), "  ");
+                append(out.schedule, sizeof(out.schedule), timezone);
+            }
+        } else if (!strcmp(kind, "at")) {
+            text(out.schedule, sizeof(out.schedule), "单次执行");
+            char when[48]{};
+            if ((field(j, schedule, "at", when, sizeof(when)) && when[0]) ||
+                cron_time(j, schedule, "atMs", when, sizeof(when))) {
+                snprintf(out.schedule, sizeof(out.schedule), "单次 %s", when);
+            }
+        } else if (!strcmp(kind, "every")) {
+            text(out.schedule, sizeof(out.schedule), "固定间隔");
+            uint64_t interval;
+            if (read_uint_count(j, schedule, "everyMs", interval) && interval) {
+                constexpr struct IntervalUnit { uint32_t milliseconds; const char *suffix; } units[] = {
+                    {86400000, "天"}, {3600000, "小时"}, {60000, "分钟"}, {1000, "秒"}, {1, "毫秒"},
+                };
+                for (const auto &unit : units) {
+                    if (interval % unit.milliseconds) continue;
+                    snprintf(out.schedule, sizeof(out.schedule), "每 %llu %s",
+                             static_cast<unsigned long long>(interval / unit.milliseconds), unit.suffix);
+                    break;
+                }
+            }
+        } else if (!strcmp(kind, "on-exit")) {
+            text(out.schedule, sizeof(out.schedule), "退出时触发");
+        } else if (!strcmp(kind, "stream")) {
+            text(out.schedule, sizeof(out.schedule), "事件触发");
+        } else {
+            text(out.schedule, sizeof(out.schedule), "调度规则不可用");
+        }
+    }
+    static void read_cron_last_run(const hs_json &j, int item, CronItem &out) {
+        const int state = hs_json_member(&j, item, "state");
+        char result[16]{};
+        if (!field(j, state, "lastRunStatus", result, sizeof(result)) &&
+            !field(j, state, "lastStatus", result, sizeof(result))) {
+            field(j, item, "lastRunStatus", result, sizeof(result));
+        }
+        const char *status = !strcmp(result, "ok") ? "成功" : !strcmp(result, "error") ? "失败" :
+                             !strcmp(result, "skipped") ? "已跳过" : "";
+        char when[32]{};
+        if (!cron_time(j, state, "lastRunAtMs", when, sizeof(when))) {
+            cron_time(j, item, "lastRunAtMs", when, sizeof(when));
+        }
+        if (when[0] || status[0]) {
+            snprintf(out.detail, sizeof(out.detail), "上次执行：%s%s%s", when, when[0] && status[0] ? "  " : "", status);
+        } else {
+            text(out.detail, sizeof(out.detail), "上次执行：暂无数据");
+        }
+    }
+    void read_cron_list(const hs_json &j) {
+        const int jobs = hs_json_member(&j, 0, "jobs");
+        if (jobs < 0 || j.tokens[jobs].type != HS_JSON_ARRAY) {
+            set_status("定时任务列表格式暂不支持", ESP_ERR_INVALID_RESPONSE);
+            return;
+        }
+        uint32_t returned = 0;
+        for (int item = hs_json_first(&j, jobs); item >= 0; item = hs_json_next(&j, jobs, item)) {
+            if (j.tokens[item].type != HS_JSON_OBJECT) {
+                set_status("定时任务列表格式暂不支持", ESP_ERR_INVALID_RESPONSE);
+                return;
+            }
+            ++returned;
+        }
+        hs_secure_zero(working->cron_items, sizeof(working->cron_items));
+        working->cron_item_count = 0;
+        for (int item = hs_json_first(&j, jobs); item >= 0 && working->cron_item_count < kCronItemCount;
+             item = hs_json_next(&j, jobs, item)) {
+            auto &out = working->cron_items[working->cron_item_count++];
+            const int id = hs_json_member(&j, item, "id");
+            bool cut = false;
+            if (id < 0 || j.tokens[id].type != HS_JSON_STRING ||
+                !hs_json_text(&j, id, out.id, sizeof(out.id), &cut) || cut || !valid_history_cursor(out.id)) out.id[0] = 0;
+            if (!field(j, item, "displayName", out.name, sizeof(out.name)) || !out.name[0]) {
+                if (!field(j, item, "name", out.name, sizeof(out.name)) || !out.name[0]) {
+                    text(out.name, sizeof(out.name), "未命名任务");
+                }
+            }
+            out.enabled_known = hs_json_bool(&j, hs_json_member(&j, item, "enabled"), &out.enabled);
+            read_cron_schedule(j, item, out);
+            read_cron_last_run(j, item, out);
+        }
+        working->cron_list_truncated = returned > kCronItemCount || boolean(j, 0, "hasMore") ||
+                                       number(j, hs_json_member(&j, 0, "total")) > returned;
+        working->cron_list_available = true;
+    }
+    bool read_cron_runs(const hs_json &j, const char *job_id) {
+        const int entries = hs_json_member(&j, 0, "entries");
+        if (entries < 0 || j.tokens[entries].type != HS_JSON_ARRAY) return false;
+        for (int item = hs_json_first(&j, entries); item >= 0; item = hs_json_next(&j, entries, item)) {
+            if (j.tokens[item].type != HS_JSON_OBJECT) return false;
+            const int key = hs_json_member(&j, item, "jobId");
+            if (key < 0) continue; // Legacy replies can omit repeated IDs within a job-scoped request.
+            char returned[kCronJobIdSize];
+            bool cut = false;
+            if (j.tokens[key].type != HS_JSON_STRING || !hs_json_text(&j, key, returned, sizeof(returned), &cut) ||
+                cut || strcmp(returned, job_id)) return false;
+        }
+        hs_secure_zero(working->cron_runs, sizeof(working->cron_runs));
+        working->cron_run_count = 0;
+        int item = hs_json_first(&j, entries);
+        for (; item >= 0 && working->cron_run_count < kCronRunCount; item = hs_json_next(&j, entries, item)) {
+            auto &run = working->cron_runs[working->cron_run_count++];
+            if (!cron_time(j, item, "runAtMs", run.time, sizeof(run.time))) cron_time(j, item, "ts", run.time, sizeof(run.time));
+            uint64_t duration;
+            run.duration_known = read_uint_count(j, item, "durationMs", duration) && duration <= UINT32_MAX;
+            if (run.duration_known) run.duration_ms = static_cast<uint32_t>(duration);
+            char status[24];
+            field(j, item, "status", status, sizeof(status));
+            run.state = !strcmp(status, "ok") ? CronRunState::Success : !strcmp(status, "error") ? CronRunState::Failed :
+                 !strcmp(status, "skipped") ? CronRunState::Skipped : CronRunState::Unknown;
+        }
+        working->cron_runs_more = item >= 0 || boolean(j, 0, "hasMore") ||
+            number(j, hs_json_member(&j, 0, "total")) > working->cron_run_count;
+        text(working->cron_runs_job_id, sizeof(working->cron_runs_job_id), job_id);
+        working->cron_runs_available = true;
+        return true;
+    }
+    void fetch_cron_runs(const Command &c, uint32_t g, hs_json &j) {
+        if (device_mode || !working->is_owner) {
+            set_status("查看运行记录需要管理账号", ESP_ERR_NOT_SUPPORTED); return;
+        }
+        const auto matches = [&](const CronItem &task) { return task.id[0] && !strcmp(task.id, c.text); };
+        if (!working->cron_list_available ||
+            !std::any_of(working->cron_items, working->cron_items + working->cron_item_count, matches)) {
+            set_status("定时任务已变化，请刷新任务列表", ESP_ERR_INVALID_STATE); return;
+        }
+        char id[kCronJobIdSize * 3];
+        if (!hs_url_encode(c.text, id, sizeof(id))) { set_status("任务标识无效", ESP_ERR_INVALID_ARG); return; }
+        snprintf(path, sizeof(path), "/api/cron/runs?id=%s&limit=%u", id, static_cast<unsigned>(kCronRunCount));
+        if (!call(path, false, nullptr, g, j)) return;
+        if (!read_cron_runs(j, c.text)) {
+            set_status("运行记录格式无效，请刷新重试", ESP_ERR_INVALID_RESPONSE); return;
+        }
+        ESP_LOGI(TAG, "Cron runs: count=%u more=%u", static_cast<unsigned>(working->cron_run_count),
+                 working->cron_runs_more ? 1u : 0u);
+        set_status("已读取运行记录");
+    }
+    void read_asr_status(const hs_json &j) {
+        bool configured;
+        if (!boolean(j, 0, "ok") || !hs_json_bool(&j, hs_json_member(&j, 0, "configured"), &configured)) {
+            set_status("语音转写状态格式暂不支持", ESP_ERR_INVALID_RESPONSE);
+            return;
+        }
+        char *out = working->asr;
+        const size_t capacity = sizeof(working->asr);
+        text(out, capacity, configured ? "转写：已配置\n" : "转写：未启用或未配置\n");
+        char model[96]{};
+        if (field(j, 0, "model", model, sizeof(model)) && model[0]) {
+            append(out, capacity, "模型：");
+            append(out, capacity, model);
+            append(out, capacity, "\n");
+        }
+        struct Limit { const char *key; const char *label; const char *suffix; };
+        for (const Limit &limit : {Limit{"maxSec", "单次时长", "秒"},
+                                   Limit{"perMin", "每分钟", "次"}, Limit{"perDay", "每天", "次"}}) {
+            double value;
+            if (!hs_json_number(&j, hs_json_member(&j, 0, limit.key), &value) || value < 0 || value > UINT32_MAX ||
+                value != static_cast<uint32_t>(value)) continue;
+            char line[64];
+            snprintf(line, sizeof(line), "%s：%lu%s\n", limit.label, static_cast<unsigned long>(value), limit.suffix);
+            append(out, capacity, line);
+        }
+        working->asr_available = true;
+    }
     void read_overview(const hs_json &j) {
+        store_gateway_health(j, *working);
         char *out = working->overview; const size_t cap = sizeof(working->overview); out[0] = 0;
         const int host = hs_json_member(&j, 0, "host"), gw = hs_json_member(&j, 0, "gw");
         auto metric = [&](int object, const char *key, const char *label, const char *unit, bool bytes = false) {
@@ -668,26 +1347,61 @@ struct Client::Impl {
         append(out, cap, "主机 CPU 按缓存刷新间隔统计；网关为进程平均值。\n");
         working->overview_available = true;
     }
-    void read_history(uint32_t g) {
+    void read_history(uint32_t g, const Command *command = nullptr, bool older = false) {
         next_history = esp_timer_get_time() + 3000000;
         if (!working->selected || !working->selected_key[0]) { set_status("请先选择会话", ESP_ERR_INVALID_STATE); return; }
+        if (command && strcmp(command->session_key, working->selected_key)) {
+            set_status("会话已切换，请重新读取消息", ESP_ERR_INVALID_STATE); return;
+        }
+        if (older && (!command || !working->history_available || !working->history_next_before[0] ||
+                      strcmp(command->text, working->history_next_before))) {
+            set_status("历史位置已更新，请重新翻到顶部", ESP_ERR_INVALID_STATE); return;
+        }
         char encoded[kSessionKeySize * 3];
         if (!hs_url_encode(working->selected_key, encoded, sizeof(encoded))) { set_status("会话标识过长", ESP_ERR_INVALID_SIZE); return; }
-        snprintf(path, sizeof(path), "/api/history?key=%s&limit=10", encoded);
+        if (older) {
+            char before[kHistoryCursorSize * 3];
+            if (!hs_url_encode(command->text, before, sizeof(before))) {
+                set_status("历史位置无法编码", ESP_ERR_INVALID_SIZE); return;
+            }
+            snprintf(path, sizeof(path), "/api/history?key=%s&limit=%u&before=%s&watch=1", encoded,
+                     static_cast<unsigned>(kHistoryPageSize), before);
+        } else snprintf(path, sizeof(path), "/api/history?key=%s&limit=%u&watch=1", encoded,
+                        static_cast<unsigned>(kHistoryPageSize));
         hs_json j{}; if (!call(path, false, nullptr, g, j)) return;
         const int array = hs_json_member(&j, 0, "messages");
         if (array < 0 || j.tokens[array].type != HS_JSON_ARRAY) { set_status("消息格式暂不支持", ESP_ERR_INVALID_RESPONSE); return; }
         char returned_key[kSessionKeySize]; bool key_cut = false;
-        if (field(j, 0, "sessionKey", returned_key, sizeof(returned_key), &key_cut) &&
-            (key_cut || strcmp(returned_key, working->selected_key))) { set_status("会话响应不匹配，已丢弃", ESP_ERR_INVALID_RESPONSE); return; }
-        char history_channel[sizeof(working->selected_channel)]{}; bool channel_cut = false;
-        if (field(j, 0, "channel", history_channel, sizeof(history_channel), &channel_cut) &&
-            !channel_cut && history_channel[0]) text(working->selected_channel, sizeof(working->selected_channel), history_channel);
-        hs_secure_zero(working->messages, sizeof(working->messages)); working->message_count = 0;
-        for (int item = hs_json_first(&j, array); item >= 0 && working->message_count < kMessageCount; item = hs_json_next(&j, array, item)) {
-            Message &m = working->messages[working->message_count++];
-            field(j, item, "id", m.id, sizeof(m.id)); field(j, item, "role", m.role, sizeof(m.role));
+        const int key_token = hs_json_member(&j, 0, "sessionKey");
+        // Some older gateways omit sessionKey. The exact request URL and
+        // worker generation still fence that response to the current session.
+        if (key_token >= 0 && j.tokens[key_token].type != HS_JSON_NULL &&
+            (j.tokens[key_token].type != HS_JSON_STRING ||
+             !hs_json_text(&j, key_token, returned_key, sizeof(returned_key), &key_cut) ||
+             key_cut || strcmp(returned_key, working->selected_key))) {
+            set_status("会话响应不匹配，已丢弃", ESP_ERR_INVALID_RESPONSE); return;
+        }
+        char cursor[kHistoryCursorSize];
+        if (!read_history_cursor(j, cursor) || (older && !strcmp(cursor, command->text))) {
+            set_status("历史位置无效，已保留现有消息", ESP_ERR_INVALID_RESPONSE); return;
+        }
+        size_t page_count = 0;
+        int item = hs_json_first(&j, array);
+        for (; item >= 0 && page_count < kHistoryPageSize; item = hs_json_next(&j, array, item)) {
+            if (j.tokens[item].type != HS_JSON_OBJECT) break;
+            Message &m = history_page[page_count++];
+            bool id_cut = false;
+            field(j, item, "id", m.id, sizeof(m.id), &id_cut);
+            if (id_cut) m.id[0] = 0; // A truncated ID cannot identify a duplicate.
+            field(j, item, "role", m.role, sizeof(m.role));
             field(j, item, "senderName", m.sender, sizeof(m.sender));
+            bool tag_cut=false;
+            if(field(j,item,"watchImage",m.image_tag,sizeof(m.image_tag),&tag_cut) && !tag_cut &&
+               strlen(m.image_tag)==24 && strspn(m.image_tag,"0123456789abcdef")==24) {
+                m.history_index=number(j,hs_json_member(&j,item,"index"),UINT32_MAX);
+                if(m.history_index<999999999U)
+                    m.image_count=std::min<uint32_t>(4,number(j,hs_json_member(&j,item,"imageCount")));
+            }
             const int content = hs_json_member(&j, item, "content");
             if (content >= 0 && j.tokens[content].type == HS_JSON_STRING) hs_json_text(&j, content, m.text, sizeof(m.text), &m.truncated);
             else if (content >= 0 && j.tokens[content].type == HS_JSON_ARRAY) {
@@ -697,33 +1411,180 @@ struct Client::Impl {
                         const size_t used = strlen(m.text); bool cut = false;
                         hs_json_text(&j, hs_json_member(&j, block, "text"), m.text + used, sizeof(m.text) - used, &cut);
                         m.truncated |= cut;
-                    } else if (!strcmp(type, "image") || !strcmp(type, "image_url")) append(m.text, sizeof(m.text), "[图片]");
+                    } else if ((!strcmp(type, "image") || !strcmp(type, "image_url")) && !m.image_count)
+                        append(m.text, sizeof(m.text), "[图片]");
                     // Thinking/tool internals are not rendered as an answer.
                 }
             }
             const int attachments = hs_json_member(&j, item, "attachments");
-            if (hs_json_first(&j, attachments) >= 0) append(m.text, sizeof(m.text), " [附件]");
+            if (hs_json_first(&j, attachments) >= 0 && !m.image_count) append(m.text, sizeof(m.text), " [附件]");
             char kind[48]{}; field(j, item, "kind", kind, sizeof(kind));
             if (boolean(j, item, "isError") || !strcmp(kind, "run-failed-before-reply")) {
-                set_status("服务端本轮回复失败，请查看消息", ESP_FAIL, "run_failed");
+                if (!older) set_status("服务端本轮回复失败，请查看消息", ESP_FAIL, "run_failed");
                 if (!m.text[0]) text(m.text, sizeof(m.text), "[本轮回复失败]");
             }
-            if (!m.text[0]) text(m.text, sizeof(m.text), "（无可显示文本）");
+            if (!m.text[0] && !m.image_count) text(m.text, sizeof(m.text), "（无可显示文本）");
         }
-        working->history_available = true; working->history_has_more = boolean(j, 0, "hasMore");
+        if ((item >= 0 && (older || page_count < kHistoryPageSize)) || (older && !page_count && cursor[0])) {
+            hs_secure_zero(history_page, sizeof(history_page));
+            set_status("历史消息格式无效，已保留现有消息", ESP_ERR_INVALID_RESPONSE); return;
+        }
+        if (older) {
+            working->history_last_prepend = prepend_older_history(*working, history_page, page_count);
+            if(working->history_last_prepend)++working->history_content_revision;
+            working->history_browsing |= working->history_last_prepend > 0;
+            ++working->history_page_revision;
+        } else {
+            char channel[sizeof(working->selected_channel)]; bool channel_cut = false;
+            if (field(j, 0, "channel", channel, sizeof(channel), &channel_cut) && !channel_cut && channel[0])
+                text(working->selected_channel, sizeof(working->selected_channel), channel);
+            if(page_count!=working->message_count || memcmp(working->messages,history_page,page_count*sizeof(Message))) {
+                hs_secure_zero(working->messages, sizeof(working->messages));
+                memcpy(working->messages, history_page, page_count * sizeof(Message));
+                ++working->history_content_revision;
+            }
+            working->message_count = static_cast<uint8_t>(page_count);
+            if (working->history_browsing) ++working->history_page_revision;
+            working->history_browsing = false;
+            working->history_last_prepend = 0;
+            restore_latest_due = false;
+        }
+        hs_secure_zero(history_page, sizeof(history_page));
+        working->history_available = true;
+        working->history_has_more = boolean(j, 0, "hasMore") || cursor[0];
+        text(working->history_next_before, sizeof(working->history_next_before), cursor);
+        if (older) ESP_LOGI(TAG, "Older history page: received=%u added=%u window=%u more=%u",
+                            static_cast<unsigned>(page_count), static_cast<unsigned>(working->history_last_prepend),
+                            static_cast<unsigned>(working->message_count), working->history_next_before[0] ? 1u : 0u);
         next_history = esp_timer_get_time() + (working->selected_active ? 3000000 : 15000000);
+    }
+    void search_chat(const Command &command, uint32_t g) {
+        if (device_mode || !working->is_owner) {
+            set_status("请用管理账号登录后搜索消息", ESP_ERR_NOT_SUPPORTED, "chat_search_scope"); return;
+        }
+        if (!working->selected || !working->selected_key[0] || strcmp(command.session_key, working->selected_key)) {
+            set_status("会话已切换，请重新搜索", ESP_ERR_INVALID_STATE); return;
+        }
+        char query[kChatSearchQuerySize];
+        char encoded_key[kSessionKeySize * 3], encoded_query[kChatSearchQuerySize * 3];
+        if (!normalize_chat_query(command.text, query) ||
+            !hs_url_encode(query, encoded_query, sizeof(encoded_query)) ||
+            !hs_url_encode(command.session_key, encoded_key, sizeof(encoded_key))) {
+            set_status("请输入有效的搜索关键词", ESP_ERR_INVALID_ARG); return;
+        }
+        snprintf(path, sizeof(path), "/api/search?sessionKey=%s&q=%s&limit=%u", encoded_key,
+                 encoded_query, static_cast<unsigned>(kChatMatchCount));
+        hs_json j{};
+        if (!call(path, false, nullptr, g, j)) return;
+        if (!store_chat_matches(j, command.session_key, query, *working)) {
+            set_status("会话搜索响应无效，已保留原结果", ESP_ERR_INVALID_RESPONSE); return;
+        }
+        ESP_LOGI(TAG, "Chat search: matches=%u truncated=%u", static_cast<unsigned>(working->chat_match_count),
+                 working->chat_search_truncated ? 1u : 0u);
+        set_status(working->chat_match_count ? "已更新搜索结果" : "没有匹配的消息");
     }
     void select_session(const Command &c) {
         working->selected = true; text(working->selected_key, sizeof(working->selected_key), c.session_key);
         text(working->selected_name, sizeof(working->selected_name), c.label[0] ? c.label : "当前会话");
         text(working->selected_channel, sizeof(working->selected_channel), c.channel[0] ? c.channel : "未知");
+        text(working->selected_model, sizeof(working->selected_model), c.model);
+        working->selected_thinking[0] = 0; working->selected_thinking_options = 0;
+        working->selected_model_locked = false;
         working->selected_active = false; working->message_count = 0; working->history_available = false;
-        working->history_has_more = false; hs_secure_zero(working->messages, sizeof(working->messages));
+        if (cache_valid) {
+            for (uint32_t i = 0; i < cached_count; ++i) {
+                if (strcmp(session_cache[i].key, c.session_key)) continue;
+                selected_properties(session_cache[i]);
+                break;
+            }
+        }
+        working->history_has_more = false; working->history_browsing = false;
+        working->history_next_before[0] = 0; working->history_last_prepend = 0;
+        restore_latest_due = false;
+        hs_secure_zero(working->messages, sizeof(working->messages));
+        working->chat_search_available = false; working->chat_search_truncated = false;
+        working->chat_match_count = 0;
+        hs_secure_zero(working->chat_search_query, sizeof(working->chat_search_query));
+        hs_secure_zero(working->chat_matches, sizeof(working->chat_matches));
         working->send_uncertain = uncertain_key[0] && !strcmp(uncertain_key, c.session_key);
         working->last_run_id[0] = 0; next_history = 0;
     }
     bool quoted_command(const Command &c) {
         return hs_json_quote(c.text, quoted, sizeof(quoted)) && hs_json_quote(c.session_key, quoted_key, sizeof(quoted_key));
+    }
+    void tune_session(const Command &c, uint32_t g, hs_json &j) {
+        if (!c.confirm || !working->selected || strcmp(c.session_key, working->selected_key)) {
+            set_status("会话已切换，请重新确认修改目标", ESP_ERR_INVALID_STATE); return;
+        }
+        if (!working->session_tune_available) {
+            set_status("当前登录无会话修改权限", ESP_ERR_NOT_SUPPORTED); return;
+        }
+        if (c.tune_field != SessionTuneField::Label && working->selected_active) {
+            set_status("请等当前会话结束生成后再调整", ESP_ERR_INVALID_STATE); return;
+        }
+        if (c.tune_field == SessionTuneField::Model && working->selected_model_locked) {
+            set_status("该会话的模型由服务器固定", ESP_ERR_NOT_SUPPORTED); return;
+        }
+        if (c.tune_field == SessionTuneField::Thinking &&
+            !(thinking_bit(c.text) & working->selected_thinking_options)) {
+            set_status("该会话不支持此思考强度", ESP_ERR_NOT_SUPPORTED); return;
+        }
+        const bool owner_alias = !device_mode && c.tune_field == SessionTuneField::Label;
+        if ((owner_alias && strlen(c.session_key) > 200) ||
+            (!owner_alias && c.tune_field == SessionTuneField::Label && !c.text[0]) || !quoted_command(c)) {
+            set_status("会话名称或设置格式无效", ESP_ERR_INVALID_ARG); return;
+        }
+        const char *property = c.tune_field == SessionTuneField::Label ? "label" :
+                               c.tune_field == SessionTuneField::Model ? "model" : "thinkingLevel";
+        if (owner_alias) snprintf(request, sizeof(request), "{\"key\":%s,\"alias\":%s}", quoted_key, quoted);
+        else snprintf(request, sizeof(request), "{\"key\":%s,\"%s\":%s,\"confirm\":true}", quoted_key, property, quoted);
+
+        if (!call(owner_alias ? "/api/aliases/set" : "/api/patch", true, request, g, j)) {
+            if (hs_failed_post_is_uncertain(response.headers_sent, response.cancelled,
+                                             response.error == ESP_OK, response.status)) {
+                cache_valid = false; next_sessions = 0;
+                set_status("修改结果待确认，请刷新会话后再试", ESP_FAIL, "tune_uncertain");
+            }
+            return;
+        }
+
+        char key[kSessionKeySize]{}, applied[kModelRefSize]{};
+        bool cut = false;
+        bool acknowledged = boolean(j, 0, "ok") && field(j, 0, "key", key, sizeof(key), &cut) &&
+                            !cut && !strcmp(key, c.session_key);
+        if (acknowledged && owner_alias) {
+            const int alias = hs_json_member(&j, 0, "alias");
+            acknowledged = alias >= 0 && (c.text[0] ? j.tokens[alias].type == HS_JSON_STRING &&
+                hs_json_text(&j, alias, applied, sizeof(applied), &cut) && !cut && applied[0] :
+                j.tokens[alias].type == HS_JSON_NULL);
+        } else if (acknowledged && device_mode) {
+            acknowledged = field(j, 0, "applied", applied, sizeof(applied), &cut) && !cut && !strcmp(applied, property);
+        } else if (acknowledged) {
+            const int entry = hs_json_member(&j, 0, "entry");
+            if (c.tune_field == SessionTuneField::Thinking)
+                acknowledged = field(j, entry, "thinkingLevel", applied, sizeof(applied), &cut) && !cut && !strcmp(applied, c.text);
+            else {
+                const int resolved = hs_json_member(&j, 0, "resolved");
+                acknowledged = (model_ref(j, resolved, "model", "modelProvider", applied, sizeof(applied)) ||
+                                model_ref(j, entry, "modelOverride", "providerOverride", applied, sizeof(applied))) &&
+                               !strcmp(applied, c.text);
+            }
+        }
+        cache_valid = false; next_sessions = 0;
+        if (!acknowledged) {
+            set_status("修改结果待确认，请刷新会话后再试", ESP_ERR_INVALID_RESPONSE, "tune_uncertain"); return;
+        }
+        if (c.tune_field == SessionTuneField::Label) {
+            const char *name = owner_alias ? applied : c.text;
+            if (name[0]) text(working->selected_name, sizeof(working->selected_name), name);
+        } else if (c.tune_field == SessionTuneField::Model) {
+            text(working->selected_model, sizeof(working->selected_model), c.text);
+            working->selected_thinking_options = 0;
+            working->selected_thinking[0] = 0;
+        } else {
+            text(working->selected_thinking, sizeof(working->selected_thinking), c.text);
+        }
+        set_status("已保存会话设置");
     }
     bool release_voice_audio() {
         if (voice_codec_claimed) {
@@ -743,8 +1604,8 @@ struct Client::Impl {
         // The selected key is captured by the explicit GUI command and never
         // inferred again after recording. This function never submits Send.
         esp_err_t error = ESP_OK;
-        if (!working->authed || !working->selected || !q.command.session_key[0] ||
-            strcmp(q.command.session_key, working->selected_key)) error = ESP_ERR_INVALID_STATE;
+        if (!working->authed || (!voice_input_only && (!working->selected || !q.command.session_key[0] ||
+            strcmp(q.command.session_key, working->selected_key)))) error = ESP_ERR_INVALID_STATE;
         if (!voice_current(g)) error = ESP_ERR_INVALID_STATE;
         if (error == ESP_OK) { set_status("正在准备麦克风"); publish(g); }
 
@@ -1017,7 +1878,7 @@ struct Client::Impl {
             device_store_retry_ms = 3000;
             if (op == DeviceStoreOp::Restore) {
                 device_restore_due = false;
-                if (result.token[0]) {
+                if (result.token[0] && (!voice_input_only || !result.pending_ack)) {
                     device_record = result; device_saved = true;
                     if (!device_suppressed) {
                         device_mode = true; restore_due = false;
@@ -1140,25 +2001,91 @@ struct Client::Impl {
             if (device_mode && pair_state == PairState::Cancelled && !device_ready) {
                 set_status("设备验证已暂停，重新打开应用可继续"); break;
             }
-            if (read_me(g) && working->authed) read_features(g);
+            if (read_me(g) && working->authed && !voice_input_only) read_features(g);
             break;
-        case CommandType::RefreshSessions: read_sessions(c.offset, g); break;
+        case CommandType::RefreshSessions: read_sessions(c, g); break;
+        case CommandType::CronStatus:
+            if (call("/api/cron/status", false, nullptr, g, j)) read_cron_status(j);
+            break;
+        case CommandType::CronList:
+            if (device_mode || !working->is_owner) {
+                set_status("查看定时任务列表需要密码登录", ESP_ERR_NOT_SUPPORTED);
+            } else if (call("/api/cron", false, nullptr, g, j)) {
+                read_cron_list(j);
+            }
+            break;
+        case CommandType::CronRuns: fetch_cron_runs(c, g, j); break;
+        case CommandType::AsrStatus:
+            if (call("/api/asr/status", false, nullptr, g, j)) read_asr_status(j);
+            break;
         case CommandType::SelectSession:
             select_session(c); publish(g); read_history(g); break;
         case CommandType::CreateSession:
             if (!hs_json_quote(c.text[0] ? c.text : "星野桌面助手", quoted_key, sizeof(quoted_key))) { set_status("会话名称无效", ESP_ERR_INVALID_ARG); break; }
-            snprintf(request, sizeof(request), "{\"label\":%s,\"displayName\":%s}", quoted_key, quoted_key);
+            if (c.model[0]) {
+                constexpr int quoted_model_max = 6 * (kModelRefSize - 1) + 2;
+                if (!hs_json_quote(c.model, quoted, quoted_model_max + 1)) { set_status("模型标识无效", ESP_ERR_INVALID_ARG); break; }
+                snprintf(request, sizeof(request), "{\"label\":%s,\"displayName\":%s,\"model\":%.*s}",
+                         quoted_key, quoted_key, quoted_model_max, quoted);
+            } else snprintf(request, sizeof(request), "{\"label\":%s,\"displayName\":%s}", quoted_key, quoted_key);
             if (call("/api/sessions/create", true, request, g, j)) {
                 char key[kSessionKeySize]; bool cut;
                 bool started;
                 if (!boolean(j, 0, "ok") || !hs_json_bool(&j, hs_json_member(&j, 0, "runStarted"), &started) || started ||
                     !field(j, 0, "key", key, sizeof(key), &cut) || cut || !dashboard(key)) { set_status("新建结果未确认，请检查会话列表后再建", ESP_ERR_INVALID_RESPONSE, "create_uncertain"); break; }
                 text(c.session_key, sizeof(c.session_key), key); text(c.label, sizeof(c.label), c.text[0] ? c.text : "星野桌面助手");
+                cache_valid = false; next_sessions = 0;
                 text(c.channel, sizeof(c.channel), "dashboard"); select_session(c); publish(g); read_history(g);
             } else if (hs_failed_post_is_uncertain(response.headers_sent, response.cancelled, response.error == ESP_OK, response.status))
                 set_status("新建结果未确认，请检查会话列表后再建", ESP_FAIL, "create_uncertain");
             break;
-        case CommandType::RefreshHistory: read_history(g); break;
+        case CommandType::TuneSession: tune_session(c, g, j); break;
+        case CommandType::MessageImage:{
+            const auto *last=working->messages+working->message_count;
+            const auto *msg=std::find_if(static_cast<const Message *>(working->messages),last,[&](const Message &m){
+                return m.image_count && !strcmp(m.image_tag,c.text);
+            });
+            if(!working->selected || strcmp(c.session_key,working->selected_key) || msg==last || c.offset>=msg->image_count ||
+               !hs_url_encode(working->selected_key,quoted_key,sizeof(quoted_key))) {
+                set_status("图片所在消息已变化，请返回刷新",ESP_ERR_INVALID_STATE);break;
+            }
+            snprintf(path,sizeof(path),"/api/history?key=%.*s&limit=1&before=%lu&watch=1&watchImage=%s&image=%u",
+                int(kSessionKeySize*3),quoted_key,(unsigned long)(msg->history_index+1),msg->image_tag,(unsigned)c.offset);
+            if(!call(path,false,nullptr,g,j,nullptr,nullptr,0,"application/json",20000,false,true))break;
+            const auto *bytes=reinterpret_cast<const uint8_t *>(body);
+            if(response.size<10 || memcmp(bytes,"H5LE",4)) {
+                set_status("服务器未提供图片预览",ESP_ERR_INVALID_RESPONSE);break;
+            }
+            const auto w=uint16_t(bytes[4]|bytes[5]<<8), h=uint16_t(bytes[6]|bytes[7]<<8);
+            if(!w || !h || w>320 || h>224 || response.size!=8+size_t(w)*h*2) {
+                set_status("图片预览数据不完整",ESP_ERR_INVALID_RESPONSE);break;
+            }
+            auto *pixels=static_cast<uint8_t *>(heap_caps_malloc(response.size-8,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+            if(!pixels){set_status("图片预览内存不足",ESP_ERR_NO_MEM);break;}
+            memcpy(pixels,body+8,response.size-8);
+            xSemaphoreTake(publish_lock,portMAX_DELAY);
+            heap_caps_free(preview.pixels);preview={pixels,w,h};preview_request=c.request_id;preview_generation=g;
+            xSemaphoreGive(publish_lock);
+            set_status("图片已加载");break;
+        }
+        case CommandType::RefreshHistory: read_history(g, c.request_id ? &c : nullptr); break;
+        case CommandType::LoadOlderHistory: read_history(g, &c, true); break;
+        case CommandType::SearchChat: search_chat(c, g); break;
+        case CommandType::ChannelStatus:
+        case CommandType::SessionGroups: {
+            if (device_mode || !working->is_owner) {
+                set_status("请使用管理账号查看", ESP_ERR_NOT_SUPPORTED, "management_scope"); break;
+            }
+            const bool channel = c.type == CommandType::ChannelStatus;
+            if (call(channel ? "/api/channels" : "/api/groups", false, nullptr, g, j)) {
+                if (channel ? store_channels(j, *working) : store_session_groups(j, *working)) {
+                    ESP_LOGI(TAG, "Management list: type=%s count=%u", channel ? "channels" : "groups",
+                             static_cast<unsigned>(channel ? working->channel_count : working->group_count));
+                    set_status(channel ? "已更新渠道状态" : "已更新会话分组");
+                } else set_status("服务返回的数据格式暂不支持", ESP_ERR_INVALID_RESPONSE);
+            }
+            break;
+        }
         case CommandType::ResolveUncertain:
             if (!c.confirm || !working->selected || strcmp(c.session_key, working->selected_key) ||
                 !uncertain_key[0] || strcmp(c.session_key, uncertain_key)) {
@@ -1187,6 +2114,7 @@ struct Client::Impl {
                 }
                 working->send_uncertain = false; uncertain_key[0] = 0;
                 acknowledge_send(g, c.request_id);
+                restore_latest_due = true;
                 set_status("QQ 消息已发送"); next_history = esp_timer_get_time() + 3000000;
             } else if (hs_failed_post_is_uncertain(response.headers_sent, response.cancelled, response.error == ESP_OK, response.status)) {
                 text(uncertain_key, sizeof(uncertain_key), c.session_key);
@@ -1211,6 +2139,7 @@ struct Client::Impl {
                     }
                     working->selected_active = true; working->send_uncertain = false; uncertain_key[0] = 0;
                     acknowledge_send(g, c.request_id);
+                    restore_latest_due = true;
                     set_status("请求已受理，等待回复"); next_history = esp_timer_get_time() + 3000000;
                 } else {
                     bool aborted = false;
@@ -1234,6 +2163,13 @@ struct Client::Impl {
             }
             break;
         }
+        case CommandType::UsageCost:
+            snprintf(path, sizeof(path), "/api/usage/cost?days=%lu", static_cast<unsigned long>(c.offset));
+            // The bridge allows the gateway up to 30 seconds for this read.
+            if (call(path, false, nullptr, g, j, nullptr, nullptr, 0, "application/json", 35000)) {
+                read_usage_cost(j, c.offset);
+            }
+            break;
         case CommandType::Models:
             if (call("/api/models", false, nullptr, g, j)) {
                 int array = hs_json_member(&j, 0, "models");
@@ -1290,6 +2226,7 @@ struct Client::Impl {
         if (working) { hs_secure_zero(working, sizeof(Snapshot)); heap_caps_free(working); working = nullptr; }
         if (publish_lock) xSemaphoreTake(publish_lock, portMAX_DELAY);
         if (published) { hs_secure_zero(published, sizeof(Snapshot)); heap_caps_free(published); published = nullptr; }
+        heap_caps_free(preview.pixels); preview={};
         if (publish_lock) xSemaphoreGive(publish_lock);
         release_transport_buffers();
     }
@@ -1322,6 +2259,7 @@ struct Client::Impl {
             if (trim || (!foreground && (p->body || p->tokens || p->session_cache))) {
                 p->wipe_response();
                 p->release_transport_buffers(true);
+                p->next_sessions = 0;
             }
             // A failed codec close cannot surrender the shared owner or free
             // this worker. Retry safely; the GUI remains asynchronous.
@@ -1332,6 +2270,7 @@ struct Client::Impl {
             }
             if (clear) {
                 p->verify_restored = false; p->pending_login_save = false;
+                p->clear_session_cache();
                 clear_private(*p->working); p->set_status("本机登录信息已清除"); p->publish(g);
                 portENTER_CRITICAL(&s_control_mux); if (p->generation == g) p->clear_auth = false; portEXIT_CRITICAL(&s_control_mux);
             }
@@ -1346,7 +2285,15 @@ struct Client::Impl {
                 portEXIT_CRITICAL(&s_control_mux);
                 hs_secure_zero(&q, sizeof(q)); continue;
             }
-            if (foreground) {
+            if (foreground && p->voice_input_only) {
+                const int64_t now = esp_timer_get_time();
+                if (status || (p->verify_restored && now >= p->next_me && now >= p->retry_reads_at)) {
+                    q.generation = g;
+                    q.command.type = CommandType::RefreshStatus;
+                    p->execute(q);
+                    p->release_transport_buffers(true);
+                }
+            } else if (foreground) {
                 const int64_t now = esp_timer_get_time();
                 if (p->initial_sync_due && p->working->authed && now >= p->retry_reads_at) {
                     p->initial_sync_due = false;
@@ -1354,10 +2301,16 @@ struct Client::Impl {
                 } else if (status || ((p->working->authed || p->verify_restored) && now >= p->next_me && now >= p->retry_reads_at)) {
                     q.generation = g; q.command.type = CommandType::RefreshStatus; p->execute(q);
                 } else if (p->working->authed && now >= p->retry_reads_at) {
-                    if (p->working->selected && now >= p->next_history) {
+                    if (p->working->selected && (!p->working->history_browsing || p->restore_latest_due) && now >= p->next_history) {
                         q.generation = g; q.command.type = CommandType::RefreshHistory; p->execute(q);
                     } else if (now >= p->next_sessions) {
-                        q.generation = g; q.command.type = CommandType::RefreshSessions; q.command.offset = p->working->session_offset; p->execute(q);
+                        q.generation = g;
+                        q.command.type = CommandType::RefreshSessions;
+                        q.command.offset = p->working->session_offset;
+                        q.command.session_filter = p->working->session_filter;
+                        q.command.session_batch_offset = p->working->session_batch_offset;
+                        text(q.command.text, sizeof(q.command.text), p->working->session_query);
+                        p->execute(q);
                     }
                 }
             }
@@ -1376,12 +2329,16 @@ struct Client::Impl {
     }
 };
 
-Client *Client::create() {
+Client *Client::create() { return createImpl(false); }
+Client *Client::createVoiceInput() { return createImpl(true); }
+
+Client *Client::createImpl(bool voice_input_only) {
     (void)hs_auth_store_init(); // creates internal-stack NVS worker; caller never accesses flash
     const esp_err_t device_init = hs_device_store_init(); // same worker; separate from remember-cookie
     void *memory = heap_caps_calloc(1, sizeof(Impl), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!memory) return nullptr;
     auto *p = new(memory) Impl;
+    p->voice_input_only = voice_input_only;
     if (device_init != ESP_OK) {
         p->device_restore_due = false;
         p->pair_status(PairState::Error, "设备存储任务不可用，可使用密码登录");
@@ -1406,16 +2363,46 @@ Client *Client::create() {
 Snapshot *Client::allocSnapshot() { return static_cast<Snapshot *>(heap_caps_calloc(1, sizeof(Snapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)); }
 void Client::freeSnapshot(Snapshot *p) { if (p) { hs_secure_zero(p, sizeof(*p)); heap_caps_free(p); } }
 esp_err_t Client::submit(const Command &command) {
-    if (!impl_ || static_cast<unsigned>(command.type) > static_cast<unsigned>(CommandType::ForgetDevice) || strnlen(command.text, sizeof(command.text)) == sizeof(command.text) ||
+    if (!impl_ || static_cast<unsigned>(command.type) > static_cast<unsigned>(CommandType::MessageImage) || strnlen(command.text, sizeof(command.text)) == sizeof(command.text) ||
         strnlen(command.session_key, sizeof(command.session_key)) == sizeof(command.session_key) ||
         strnlen(command.label, sizeof(command.label)) == sizeof(command.label) ||
-        strnlen(command.channel, sizeof(command.channel)) == sizeof(command.channel)) return ESP_ERR_INVALID_ARG;
+        strnlen(command.channel, sizeof(command.channel)) == sizeof(command.channel) ||
+        strnlen(command.model, sizeof(command.model)) == sizeof(command.model)) return ESP_ERR_INVALID_ARG;
     if ((command.type == CommandType::Login || command.type == CommandType::Send || command.type == CommandType::SendQQ || command.type == CommandType::SearchMemory) && !command.text[0]) return ESP_ERR_INVALID_ARG;
     if ((command.type == CommandType::SendQQ || command.type == CommandType::ResolveUncertain || command.type == CommandType::ForgetDevice) && !command.confirm) return ESP_ERR_INVALID_ARG;
     if (command.type == CommandType::Login && strlen(command.text) > 256) return ESP_ERR_INVALID_SIZE;
     if (command.type == CommandType::CreateSession && strlen(command.text) > 120) return ESP_ERR_INVALID_SIZE;
+    if (command.type == CommandType::TuneSession) {
+        if (!command.confirm || !command.session_key[0] || command.tune_field > SessionTuneField::Thinking)
+            return ESP_ERR_INVALID_ARG;
+        if (command.tune_field == SessionTuneField::Label && !alias_length_allowed(command.text)) return ESP_ERR_INVALID_SIZE;
+        if (command.tune_field == SessionTuneField::Model && (!command.text[0] || strlen(command.text) >= kModelRefSize))
+            return ESP_ERR_INVALID_ARG;
+        if (command.tune_field == SessionTuneField::Thinking && !thinking_bit(command.text)) return ESP_ERR_INVALID_ARG;
+    }
+    if (command.type == CommandType::UsageCost && command.offset != 7 && command.offset != 30 && command.offset != 90)
+        return ESP_ERR_INVALID_ARG;
+    if (command.type == CommandType::LoadOlderHistory &&
+        (!command.session_key[0] || !valid_history_cursor(command.text))) return ESP_ERR_INVALID_ARG;
+    if (command.type == CommandType::CronRuns &&
+        (strlen(command.text) >= kCronJobIdSize || !valid_history_cursor(command.text))) return ESP_ERR_INVALID_ARG;
+    if (command.type == CommandType::SearchChat) {
+        char query[kChatSearchQuerySize];
+        if (!command.session_key[0] || !normalize_chat_query(command.text, query)) return ESP_ERR_INVALID_ARG;
+    }
+    if(command.type==CommandType::MessageImage && (!command.session_key[0] || command.offset>=4 ||
+       strlen(command.text)!=24 || strspn(command.text,"0123456789abcdef")!=24))return ESP_ERR_INVALID_ARG;
+    if (command.type == CommandType::RefreshSessions) {
+        if (strlen(command.text) >= kSessionQuerySize) return ESP_ERR_INVALID_SIZE;
+        if (command.session_filter > SessionFilter::Active ||
+            (sessions_filtered(command.session_filter, command.text) && command.session_batch_offset % kServerSessionPage)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    if (impl_->voice_input_only && command.type != CommandType::TranscribeMic) return ESP_ERR_NOT_SUPPORTED;
     if ((command.type == CommandType::SelectSession || command.type == CommandType::Send || command.type == CommandType::Abort ||
-         command.type == CommandType::TranscribeMic || command.type == CommandType::SendQQ || command.type == CommandType::ResolveUncertain) && !command.session_key[0]) return ESP_ERR_INVALID_ARG;
+         (command.type == CommandType::TranscribeMic && !impl_->voice_input_only) || command.type == CommandType::SendQQ ||
+         command.type == CommandType::ResolveUncertain) && !command.session_key[0]) return ESP_ERR_INVALID_ARG;
     Impl *p = impl_; esp_err_t result = ESP_OK;
     hs_auth_store_status_t auth{}; hs_auth_store_status(&auth);
     uint32_t cancel_restore = 0; bool forget_saved = false;
@@ -1513,9 +2500,19 @@ void Client::setForeground(bool foreground) {
 }
 bool Client::copySnapshot(Snapshot &out) const {
     Impl *p = impl_; if (!p) return false;
+    hs_auth_store_status_t auth{}; hs_auth_store_status(&auth);
     if (xSemaphoreTake(p->publish_lock, 0) != pdTRUE) return false;
     if (!p->published) { xSemaphoreGive(p->publish_lock); return false; }
-    memcpy(&out, p->published, sizeof(out));
+    const auto &src=*p->published;
+    const auto revision=src.revision+auth.revision;
+    // Only this API writes a UI snapshot. Busy/voice/credential state can
+    // also change between worker publications and is applied again below.
+    if(!out.snapshot_received || out.generation!=src.generation || out.revision!=revision ||
+       out.authed!=src.authed || out.voice_state!=src.voice_state) {
+        memcpy(&out,&src,sizeof(out));
+        out.snapshot_received=true;
+    }
+    out.busy=src.busy;
     const uint32_t voice_generation = p->published_voice_generation;
     const uint32_t voice_serial = p->published_voice_serial;
     xSemaphoreGive(p->publish_lock);
@@ -1532,11 +2529,17 @@ bool Client::copySnapshot(Snapshot &out) const {
         hs_secure_zero(out.voice_session_key, sizeof(out.voice_session_key));
     }
     if (clear) { clear_private(out); text(out.status, sizeof(out.status), "正在退出登录"); }
-    hs_auth_store_status_t auth{}; hs_auth_store_status(&auth);
     out.remember_login = auth.remember; out.remember_busy = auth.busy;
     out.remember_saved = auth.saved; out.remember_error = auth.error;
-    out.revision += auth.revision;
+    out.revision = revision;
     return true;
+}
+bool Client::takePreview(uint32_t request,Preview &out) {
+    auto *p=impl_;
+    if(!p || out.pixels || xSemaphoreTake(p->publish_lock,0)!=pdTRUE)return false;
+    const bool ready=request && p->preview_request==request && p->preview.pixels && p->current(p->preview_generation);
+    if(ready){out=p->preview;p->preview={};p->preview_request=0;}
+    xSemaphoreGive(p->publish_lock);return ready;
 }
 void Client::shutdown() {
     if (!impl_) return;

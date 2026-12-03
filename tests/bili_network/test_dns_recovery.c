@@ -40,7 +40,7 @@ esp_err_t esp_netif_get_dns_info(esp_netif_t *n,esp_netif_dns_type_t slot,esp_ne
 esp_err_t esp_netif_set_dns_info(esp_netif_t *n,esp_netif_dns_type_t slot,esp_netif_dns_info_t *value){assert(core&&n==&station&&slot<3);servers[slot]=*value;sets++;return 0;}
 err_t tcpip_try_callback(void (*fn)(void *),void *arg){if(queue_fail)return ERR_MEM;assert(!queued);queued=fn;queued_arg=arg;return ERR_OK;}
 err_t dns_gethostbyname_addrtype(const char *host,ip_addr_t *out,dns_found_callback fn,void *arg,u8_t type){
-    assert(core&&!native_active&&type==LWIP_DNS_ADDRTYPE_IPV4&&!strcmp(host,"jiexi.ume.wiki"));queries++;
+    assert(core&&!native_active&&type==LWIP_DNS_ADDRTYPE_IPV4&&!strcmp(host,"media.example.com"));queries++;
     if(mode==CACHED){out->addr=1;return ERR_OK;}
     native_active=true;native_found=fn;native_arg=arg;return ERR_INPROGRESS;
 }
@@ -81,9 +81,9 @@ static void reset(void){
     queries=sets=allocations=frees=open_count=write_count=0;clock_us=0;cancel_at=-1;log_used=0;logs[0]=0;mode=HEALTHY;
     s_epoch_valid=s_recovered=false;s_last_recovery=0;memset(&s_epoch,0,sizeof(s_epoch));change_lease_after_failure=false;
 }
-static esp_err_t prepare(int64_t budget){return bili_dns_prepare("https://jiexi.ume.wiki/bili",clock_us+budget,active,NULL);}
+static esp_err_t prepare(int64_t budget){return bili_dns_prepare("https://media.example.com/bili",clock_us+budget,active,NULL);}
 static esp_err_t send_once(int64_t budget){
-    int64_t deadline=clock_us+budget;esp_err_t rc=bili_dns_prepare("https://jiexi.ume.wiki/bili",deadline,active,NULL);
+    int64_t deadline=clock_us+budget;esp_err_t rc=bili_dns_prepare("https://media.example.com/bili",deadline,active,NULL);
     if(rc==0){char b[2048];RequestIo io={0};transferResponse((void*)1,"{}",2,b,sizeof(b),deadline,active,NULL,&io);rc=io.result;}
     return rc;
 }
@@ -120,6 +120,6 @@ int main(void){
     reset();mode=NODATA;servers[1].ip.u_addr.ip4.addr=ESP_IP4TOADDR(1,1,1,1);servers[2].ip.u_addr.ip4.addr=ESP_IP4TOADDR(8,8,8,8);
     assert(prepare(12000000)==ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME&&sets==0&&queries==1&&main_address()==gateway);
     reset();mode=CACHED;assert(send_once(12000000)==0&&queries==1&&open_count==1&&allocations==frees);
-    assert(!strstr(logs,"https://")&&!strstr(logs,"Bearer")&&!strstr(logs,"jiexi.ume.wiki"));
+    assert(!strstr(logs,"https://")&&!strstr(logs,"Bearer")&&!strstr(logs,"media.example.com"));
     reset();puts("PRODUCTION_DNS_PRIMARY_BACKUP_NODATA_RECOVERY_LIFETIME_COOLDOWN_SINGLE_POST_PASS");return 0;
 }

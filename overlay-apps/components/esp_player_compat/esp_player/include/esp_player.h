@@ -70,6 +70,8 @@ typedef struct {
     bool hosino_managed_mjpeg_http;
     const char *hosino_http_base_url;
     const char *hosino_http_authorization;
+    bool hosino_exchange_video_frames;
+    bool hosino_network_vod;  /*!< A buffered on-demand stream advances on delivered PCM. */
 } esp_player_config_t;
 
 /**
@@ -79,6 +81,11 @@ typedef struct {
  *        and destroyed by esp_player_deinit().
  */
 typedef struct esp_player_stream *esp_player_handle_t;
+
+/* For the synchronous, uncached video sink only. On success ownership of
+ * two heap_caps allocations is exchanged. The replacement may be NULL/0. */
+bool esp_player_exchange_video_frame(esp_player_handle_t player, const uint8_t *source, size_t expected_bytes,
+                                     uint8_t **replacement, size_t *capacity);
 
 /**
  * @brief  Initialize player

@@ -109,7 +109,7 @@ static void finished_playback(esp_player_stream_t *stream);
 static void pause_playback(esp_player_stream_t *stream);
 static void stop_playback(esp_player_stream_t *stream);
 static void prepare_pipelines_for_seek(esp_player_stream_t *stream);
-static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state);
+static bool seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state);
 static void handle_playback_finished(esp_player_stream_t *stream);
 static void handle_error_state(esp_player_stream_t *stream, esp_player_state_t old_state);
 
@@ -181,13 +181,31 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
     /* Unblock the esp_player_seek() caller (it is waiting on _CTRL_PLAYER_SEEKING). */
     player_set_events(stream, _CTRL_PLAYER_SEEKING);
 
+    if (current_state == ESP_PLAYER_STATE_FINISHED) {
+        // EOF may have won the race after esp_player_seek() queued the command.
+        // The extractor is closed. Match the public FINISHED-state seek path.
+        stream->start_pos_ms = seek_target;
+        player_sync_set_render_pts(stream->sync_handle, seek_target);
+        stream->is_seeking = false;
+        esp_player_event_msg_t event = {.event_type = ESP_PLAYER_EVENT_SEEK_DONE};
+        player_send_event(stream, &event);
+        return true;
+    }
     player_sync_set_seek_in_progress(stream->sync_handle, true);
     if (stream->sync_handle) {
         player_sync_resume(stream->sync_handle);
     }
     prepare_pipelines_for_seek(stream);
     if (current_state == ESP_PLAYER_STATE_PLAYING || current_state == ESP_PLAYER_STATE_PAUSED) {
-        seek_playback(stream, current_state);
+        if (!seek_playback(stream, current_state)) {
+            player_sync_set_seek_in_progress(stream->sync_handle, false);
+            // Quiesced tracks need the normal teardown before the app can retry.
+            // Keep is_seeking set during teardown so it releases the API waiter.
+            player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_EXTRACTOR, "seek did not complete");
+            player_transition_to_state(stream, ESP_PLAYER_STATE_ERROR);
+            stream->is_seeking = false;
+            return true;
+        }
     }
 
     player_sync_set_seek_in_progress(stream->sync_handle, false);
@@ -195,7 +213,9 @@ static bool handle_cmd_seek(esp_player_stream_t *stream, const esp_player_cmd_ms
         /* seek_playback() already reset tracking before the extractor resumed. */
         player_sync_set_render_pts(stream->sync_handle, seek_target);
         esp_player_event_msg_t event_msg = {.event_type = ESP_PLAYER_EVENT_SEEK_DONE, .data = NULL, .data_len = 0};
+        stream->is_seeking = false;
         player_send_event(stream, &event_msg);
+        return true;
     }
     stream->is_seeking = false;
     return true;
@@ -723,14 +743,15 @@ static void handle_error_state(esp_player_stream_t *stream, esp_player_state_t o
     }
 }
 
-static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state)
+static bool seek_playback(esp_player_stream_t *stream, esp_player_state_t old_state)
 {
     ESP_LOGI(TAG, "Seeking playback");
     player_clear_events(stream, _CTRL_PLAYER_DECODER_AUDIO_SEEK_DONE | _CTRL_PLAYER_DECODER_VIDEO_SEEK_DONE);
 
     esp_gmf_element_handle_t ext_el_seek = player_extractor_el(stream);
-    if (ext_el_seek && (stream->expected_tasks & TASK_STATUS_EXTRACTOR_RUNNING)) {
-        player_extractor_seek(ext_el_seek, player_sync_get_seek_target(stream->sync_handle));
+    if ((stream->task_status & TASK_STATUS_EXTRACTOR_RUNNING) &&
+        (!ext_el_seek || player_extractor_seek(ext_el_seek, player_sync_get_seek_target(stream->sync_handle)) != ESP_GMF_ERR_OK)) {
+        return false;
     }
     ESP_LOGD(TAG, "%s:%d old_state=%s expected_tasks=0x%" PRIx8 " task_status=0x%" PRIx8,
              __func__, __LINE__, get_state_name(old_state), stream->expected_tasks, stream->task_status);
@@ -762,11 +783,16 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
     s_vid_ops->seek_flush_render(stream, &video_render_el);
 
     if (stream->task_status & TASK_STATUS_EXTRACTOR_RUNNING) {
-        esp_gmf_pipeline_resume(stream->extractor);
+        if (esp_gmf_pipeline_resume(stream->extractor) != ESP_GMF_ERR_OK) {
+            return false;
+        }
     } else {
         stream->start_pos_ms = player_sync_get_seek_target(stream->sync_handle);
-        player_create_extractor_pipeline(stream);
+        const esp_player_err_t result = player_create_extractor_pipeline(stream);
         stream->start_pos_ms = 0;
+        if (result != ESP_PLAYER_ERR_OK) {
+            return false;
+        }
     }
     s_aud_ops->seek_resume_or_create_decoder(stream);
     s_vid_ops->seek_resume_or_create_decoder(stream);
@@ -779,10 +805,10 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
     }
     uint32_t seek_done_bits = s_aud_ops->seek_done_bit(stream) | s_vid_ops->seek_done_bit(stream);
     if (s_aud_ops->seek_wait_decoder_done(stream, seek_done_bits)) {
-        return;
+        return false;
     }
     if (s_vid_ops->seek_wait_decoder_done(stream, seek_done_bits)) {
-        return;
+        return false;
     }
     ESP_LOGD(TAG, "%s-%d-old_state: %s-stream->main_state: %s\n", __func__, __LINE__, get_state_name(old_state), get_state_name(stream->main_state));
 
@@ -837,6 +863,7 @@ static void seek_playback(esp_player_stream_t *stream, esp_player_state_t old_st
             }
         }
     }
+    return true;
 }
 
 static void start_decoder_by_mode(esp_player_stream_t *stream, uint8_t av_mask)

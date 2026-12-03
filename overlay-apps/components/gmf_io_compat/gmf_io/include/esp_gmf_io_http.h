@@ -105,6 +105,15 @@ typedef struct {
  */
 esp_gmf_err_t esp_gmf_io_http_init(http_io_cfg_t *config, esp_gmf_io_handle_t *io);
 
+/** Seek through GMF, distinguishing a direct music reader's seek callback
+ * from a concurrent close. Other input schemes use the normal GMF seek. */
+esp_gmf_err_t hosino_gmf_io_seek(esp_gmf_io_handle_t handle, uint64_t pos);
+
+/** Read for the extractor, replaying recently consumed bytes of a remote
+ * FLAC after a short backwards seek. Other sources pass through. */
+int hosino_gmf_io_read_cached(esp_gmf_io_handle_t handle,void *buf,uint32_t size,
+                              int (*read_source)(void *,uint32_t,void *),void *ctx);
+
 /**
  * @brief  Reset http information.
  *

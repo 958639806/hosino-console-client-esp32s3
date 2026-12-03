@@ -702,7 +702,7 @@ bool player_sync_local_mjpeg_decode_frame(player_sync_handle_t handle, uint64_t 
                           : !sync->mjpeg_clock.video_seen ? HOSINO_PLAYER_CLOCK_FIRST_FRAME
                           : HOSINO_PLAYER_CLOCK_KEEP_ON_TIME;
         decision = hosino_mjpeg_clock_decide(&sync->mjpeg_clock, pts_ms, now_us,
-                                             frame_ms);
+                                             frame_ms, !(stream && stream->hosino_network_vod));
         if (decision.reanchor_reason) sample.decision = HOSINO_PLAYER_CLOCK_REANCHOR;
         else if (decision.drop_audio) sample.decision = HOSINO_PLAYER_CLOCK_DROP_AUDIO;
         else if (decision.drop_wall) sample.decision = HOSINO_PLAYER_CLOCK_DROP_WALL;

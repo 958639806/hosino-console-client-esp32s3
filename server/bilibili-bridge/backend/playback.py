@@ -22,6 +22,16 @@ from real_stream_probe import media_url
 PROFILES = {"standard": {"width": 320, "height": 180, "fps": 20, "auto_kbps": 1800},
             "clear": {"width": 480, "height": 270, "fps": 15, "auto_kbps": 2500}}
 RATES = (0, 800, 1200, 1800, 2500, 3500)
+FRAME_RATES = (12, 15, 20, 24, 30)
+# Integer kbps labels for the three FLV PCM16 mono sample rates.
+PCM_SAMPLE_RATES = {176: 11025, 353: 22050, 706: 44100}
+DEFAULT_AUDIO_KBPS = 353
+QUALITIES = (2, 4, 8, 12, 20, 31)
+# Opt-in only: keep both advertised resolutions and the user's video budget.
+# These are finite compatibility choices, not network-throughput estimates.
+ADAPTIVE_FPS = {"standard": (15, 10, 8, 5), "clear": (12, 10, 8, 5)}
+PREPARE_SECONDS = 42
+SOURCE_BYTES_PER_HOUR = 1024**3
 MEDIA_ERROR = re.compile(r"\b(?:error|invalid|corrupt(?:ed)?|premature(?:ly)?|partial|failed)\b", re.I)
 
 
@@ -127,7 +137,8 @@ class CDNHandler(BaseHTTPRequestHandler):
         if job.stopped.is_set() or generation != job.nonce or time.monotonic() >= job.deadline:
             self.send_error(410)
             return
-        if not job.relay_slots.acquire(blocking=False):
+        wait = min(getattr(job, "relay_slot_wait_seconds", 0), max(0, job.deadline - time.monotonic()))
+        if not job.relay_slots.acquire(timeout=wait):
             with job.lock:
                 job.report["cdn_requests"].append({"kind": kind, "phase": getattr(job, "status", "unknown"),
                     "range_start": None, "range_end": None, "statuses": [], "expected_bytes": None,
@@ -140,6 +151,7 @@ class CDNHandler(BaseHTTPRequestHandler):
                "statuses": [], "expected_bytes": None, "received_bytes": 0,
                "curl_error_code": None, "error": None, "seconds": None, "cancelled": False, "local_status": None}
         started = time.monotonic()
+        source_byte_limit = getattr(job, "source_byte_limit", SOURCE_BYTES_PER_HOUR)
         with job.lock:
             job.report["cdn_requests"].append(row)
         try:
@@ -214,7 +226,7 @@ class CDNHandler(BaseHTTPRequestHandler):
                             row["error"] = "body_length"
                             return CURL_WRITEFUNC_ERROR
                         with job.lock:
-                            if job.source_bytes + len(data) > 1024 * 1024 * 1024:
+                            if job.source_bytes + len(data) > source_byte_limit:
                                 row["error"] = "job_byte_limit"
                                 return CURL_WRITEFUNC_ERROR
                             job.source_bytes += len(data)
@@ -282,13 +294,24 @@ class CDNHandler(BaseHTTPRequestHandler):
 
 
 class Playback:
-    def __init__(self, manager, raw, cid, profile, rate, source_position, seconds):
+    def __init__(self, manager, raw, cid, profile, rate, source_position, seconds, allow_adaptive_fps=False,
+                 native_aspect=False, frame_rate=None, audio_kbps=DEFAULT_AUDIO_KBPS):
         self.manager, self.bvid, self.cid = manager, raw["bvid"], cid
-        self.profile_name, self.profile = profile, PROFILES[profile]
+        self.profile_name, self.profile = profile, dict(PROFILES[profile])
+        if frame_rate is not None:
+            self.profile["fps"] = frame_rate
+        self.native_aspect, self.video_geometry = native_aspect, None
+        self.allow_adaptive_fps = allow_adaptive_fps and frame_rate is None
+        self.requested_video_fps = self.profile["fps"]
+        self.audio_kbps = audio_kbps
+        self.audio_sample_rate = PCM_SAMPLE_RATES[audio_kbps]
+        self.effective_video_fps, self.fps_adjustment_reason = None, None
         self.requested_kbps, self.target_kbps = rate, rate or self.profile["auto_kbps"]
         self.position, self.duration, self.seconds = source_position, seconds, seconds - source_position
+        self.source_byte_limit = max(SOURCE_BYTES_PER_HOUR, int(self.seconds * SOURCE_BYTES_PER_HOUR / 3600))
         self.session_id, self.nonce = secrets.token_urlsafe(18), secrets.token_hex(16)
-        self.created, self.deadline = time.monotonic(), time.monotonic() + min(3630, self.seconds + 90)
+        self.created = time.monotonic()
+        self.deadline = self.created + PREPARE_SECONDS + 60
         self.status, self.error = "preparing", None
         self.quality, self.sample_kbps, self.sample_peak_kbps = None, None, None
         self.lock = threading.RLock()
@@ -309,11 +332,19 @@ class Playback:
 
     def public(self):
         with self.lock:
+            geometry = self.public_video_geometry()
             return {"session_id": self.session_id, "stream_path": "/v1/streams/" + self.session_id,
                     "duration": self.duration, "position_seconds": self.position, "profile": self.profile_name,
                     "video_kbps": self.requested_kbps, "status": self.status, "selected_quality": self.quality,
                     "target_video_kbps": self.target_kbps, "sample_video_kbps": self.sample_kbps,
                     "sample_peak_1s_video_kbps": self.sample_peak_kbps,
+                    **geometry,
+                    "allow_adaptive_fps": self.allow_adaptive_fps,
+                    "frame_rate": self.requested_video_fps, "audio_kbps": self.audio_kbps,
+                    "audio_sample_rate": self.audio_sample_rate, "audio_bps": self.audio_sample_rate * 16,
+                    "requested_video_fps": self.requested_video_fps,
+                    "effective_video_fps": self.effective_video_fps,
+                    "fps_adjustment_reason": self.fps_adjustment_reason,
                     "rate_control": "3s_sample_average_not_CBR_or_full_video_guarantee",
                     "error": self.error,
                     "diagnostics": {"encoder_exit_code": self.report["encoder_exit_code"],
@@ -326,6 +357,12 @@ class Playback:
                         "source_drains": list(self.report["source_drains"]),
                         "stale_source_requests": self.report["stale_source_requests"],
                         "sample_attempts": list(self.sample_attempts)}}
+
+    def public_video_geometry(self):
+        if self.video_geometry is None or self.status not in ("ready", "playing", "ended"):
+            return {}
+        width, height = self.video_geometry
+        return {"video_width": width, "video_height": height}
 
     def start_process(self, command, **kwargs):
         with self.lock:
@@ -345,13 +382,54 @@ class Playback:
         return [self.manager.ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-filter_threads", "2", "-filter_complex_threads", "2"]
 
     def input_command(self, kind, realtime=False):
-        return ["-threads", "2", *(["-re"] if realtime else []), "-rw_timeout", "15000000",
+        # Fill the client's startup buffer promptly, then pace both tracks
+        # at source speed. Sampling still runs without realtime pacing.
+        return ["-threads", "2", *(["-re", "-readrate_initial_burst", "1.5"] if realtime else []), "-rw_timeout", "15000000",
                 "-ss", str(self.position), "-i", self.source_url(kind)]
 
     def video_command(self, quality):
-        return ["-vf", "scale=%d:%d:flags=bilinear,fps=%d" %
-                (self.profile["width"], self.profile["height"], self.profile["fps"]),
+        width, height, fps = (self.profile[key] for key in ("width", "height", "fps"))
+        if self.native_aspect:
+            if self.video_geometry is None:
+                # FFmpeg applies display rotation before this graph. The display
+                # aspect chooses the box, and reset_sar converts to square pixels.
+                filters = (f"scale=w='if(gte(dar,1),{width},{height})':h='if(gte(dar,1),{height},{width})':"
+                           "flags=bilinear:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1")
+            else:
+                # Use the probed JPEG raster for all subsequent samples and the
+                # live stream. In particular, avoid a second rounding of SAR.
+                width, height = self.video_geometry
+                filters = f"scale={width}:{height}:flags=bilinear:reset_sar=1"
+        else:
+            filters = (f"scale={width}:{height}:flags=bilinear:force_original_aspect_ratio=decrease:"
+                       f"force_divisible_by=2:reset_sar=1,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black")
+        filters += f",fps={fps}"
+        return ["-vf", filters,
                 "-c:v", "mjpeg", "-threads:v", "2", "-q:v", str(quality), "-pix_fmt", "yuvj420p"]
+
+    def probe_sample(self, sample, timeout):
+        fields = "packet=size,pts_time"
+        command = [self.manager.ffprobe, "-v", "error", "-show_packets"]
+        if self.native_aspect:
+            command += ["-select_streams", "v:0", "-show_streams"]
+            fields += ":stream=codec_name,width,height,sample_aspect_ratio"
+        raw = self.run_small(command + ["-show_entries", fields, "-of", "json", str(sample)], timeout=timeout)
+        result = json.loads(raw)
+        if self.native_aspect:
+            streams = result.get("streams") or []
+            require(len(streams) == 1 and isinstance(streams[0], dict),
+                    "sample_geometry", "视频预处理画面尺寸无效，请重试", 502)
+            stream = streams[0]
+            width, height = stream.get("width"), stream.get("height")
+            long_edge, short_edge = self.profile["width"], self.profile["height"]
+            require(stream.get("codec_name") == "mjpeg" and stream.get("sample_aspect_ratio", "N/A") in ("1:1", "N/A")
+                    and type(width) is int and type(height) is int and 2 <= width <= long_edge and 2 <= height <= long_edge
+                    and min(width, height) <= short_edge and width % 2 == 0 and height % 2 == 0,
+                    "sample_geometry", "视频预处理画面尺寸无效，请重试", 502)
+            require(self.video_geometry in (None, (width, height)),
+                    "sample_geometry", "视频预处理画面尺寸发生变化，请重试", 502)
+            self.video_geometry = (width, height)
+        return result.get("packets") or []
 
     def run_small(self, command, timeout=12):
         process = self.start_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -398,38 +476,63 @@ class Playback:
                 require(remaining > 0, "source_drain_timeout", "视频预处理连接清理超时，请重试", 504)
                 self.source_condition.wait(min(remaining, 0.05 if pending else remaining))
 
+    def preparation_remaining(self):
+        remaining = self.created + PREPARE_SECONDS - time.monotonic()
+        require(remaining > 0, "prepare_timeout", "视频预处理超过时间限制", 504)
+        return remaining
+
+    def calibrate_sample(self, quality, fps, sample_seconds, sample):
+        # Both calibration and the actual output use this job's private copy.
+        # A reduced fps is never selected by extrapolating a higher-fps sample.
+        self.profile["fps"] = fps
+        self.run_small(self.base_command() + self.input_command("video") +
+            ["-t", str(sample_seconds), "-map", "0:v:0", *self.video_command(quality), "-an", "-f", "flv", str(sample)],
+            timeout=min(12, self.preparation_remaining()))
+        self.wait_sources_idle("sample_q%d_fps%d" % (quality, fps), timeout=min(9, self.preparation_remaining()))
+        packets = self.probe_sample(sample, timeout=min(5, self.preparation_remaining()))
+        measured = sample_statistics(packets, sample_seconds, fps)
+        self.preparation_remaining()
+        self.sample_attempts.append({"quality": quality, "fps": fps, **measured})
+        self.quality = quality
+        self.sample_kbps, self.sample_peak_kbps = measured["average_video_kbps"], measured["peak_1s_video_kbps"]
+        return self.sample_kbps <= self.target_kbps
+
     def prepare(self):
         try:
-            self.manager.wait_prior_sources(self)
+            self.manager.wait_prior_sources(self, timeout=min(9, self.preparation_remaining()))
             self.sources = self.manager.client.sources(self.bvid, self.cid)
             # Publication and start are atomic with respect to stop(). No relay
             # may appear after DELETE has already cleaned a preparing job.
             with self.lock:
+                self.preparation_remaining()
                 require(not self.stopped.is_set(), "playback_stopped", "播放已经停止", 409)
                 self.server = SourceServer(self)
-                self.serving = threading.Thread(target=self.server.serve_forever, daemon=True)
+                self.serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
                 self.serving.start()
             sample_seconds = min(3.0, self.seconds)
-            for quality in (2, 4, 8, 12, 20, 31):
-                require(time.monotonic() - self.created < 42, "prepare_timeout", "视频预处理超过时间限制", 504)
-                sample = Path(self.directory.name) / "sample.flv"
-                self.run_small(self.base_command() + self.input_command("video") +
-                    ["-t", str(sample_seconds), "-map", "0:v:0", *self.video_command(quality), "-an", "-f", "flv", str(sample)])
-                self.wait_sources_idle("sample_q" + str(quality))
-                raw = self.run_small([self.manager.ffprobe, "-v", "error", "-show_packets", "-show_entries",
-                    "packet=size,pts_time", "-of", "json", str(sample)], timeout=5)
-                packets = json.loads(raw).get("packets") or []
-                measured = sample_statistics(packets, sample_seconds, self.profile["fps"])
-                rate, peak = measured["average_video_kbps"], measured["peak_1s_video_kbps"]
-                self.sample_attempts.append({"quality": quality, **measured})
-                self.quality, self.sample_kbps, self.sample_peak_kbps = quality, rate, peak
-                if rate <= self.target_kbps:
+            sample = Path(self.directory.name) / "sample.flv"
+            fits = False
+            for quality in QUALITIES:
+                fits = self.calibrate_sample(quality, self.requested_video_fps, sample_seconds, sample)
+                if fits:
                     break
-            require(self.sample_kbps <= self.target_kbps, "bitrate_unattainable", "该内容在所选码率下仍过大，请提高码率", 422)
+            # Only an actual, complete q31 sample above the unchanged ceiling
+            # can enter the fallback. Old clients never take this branch.
+            if not fits and self.allow_adaptive_fps:
+                for fps in ADAPTIVE_FPS[self.profile_name]:
+                    fits = self.calibrate_sample(QUALITIES[-1], fps, sample_seconds, sample)
+                    if fits:
+                        break
+            require(fits, "bitrate_unattainable",
+                    "该内容在所选码率和允许帧率下仍过大，请选择其他内容或调整播放设置", 422)
             sample.unlink(missing_ok=True)
-            self.wait_sources_idle("before_ready")
+            self.wait_sources_idle("before_ready", timeout=min(9, self.preparation_remaining()))
             with self.lock:
+                self.preparation_remaining()
                 if not self.stopped.is_set():
+                    self.effective_video_fps = self.profile["fps"]
+                    if self.effective_video_fps != self.requested_video_fps:
+                        self.fps_adjustment_reason = "complete_q31_sample_above_target_at_requested_fps"
                     self.status = "ready"
             self.ready.set()
             # A prepared job cannot keep resources forever without a consumer.
@@ -465,11 +568,13 @@ class Playback:
         if self.error:
             raise ApiError(self.error["code"], self.error["message"], 502)
         with self.lock:
-            require(not self.claimed and not self.stopped.is_set(), "playback_stopped", "播放已经停止", 409)
+            require(not self.claimed and not self.stopped.is_set() and time.monotonic() < self.deadline,
+                    "playback_stopped", "播放已经停止", 409)
             self.claimed, self.status = True, "playing"
+            self.deadline = time.monotonic() + self.seconds + 90
         command = self.base_command() + self.input_command("video", True) + self.input_command("audio", True) + [
             "-t", str(self.seconds), "-map", "0:v:0", "-map", "1:a:0", *self.video_command(self.quality),
-            "-c:a", "pcm_s16le", "-ar", "22050", "-ac", "1", "-flush_packets", "1",
+            "-c:a", "pcm_s16le", "-ar", str(self.audio_sample_rate), "-ac", "1", "-flush_packets", "1",
             "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"]
         process = self.start_process(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         diagnostics = deque(maxlen=16)
@@ -581,23 +686,46 @@ class PlaybackManager:
                                                "seconds": time.monotonic() - started})
 
     def create(self, body):
-        require(set(body) <= {"bvid", "cid", "profile", "video_kbps", "position_seconds"}, message="播放参数包含未知字段")
+        require(set(body) <= {"bvid", "cid", "profile", "video_kbps", "position_seconds", "allow_adaptive_fps",
+                              "native_aspect", "frame_rate", "audio_kbps", "replace_session"},
+                message="播放参数包含未知字段")
         identifier = bvid(body.get("bvid"))
         profile, rate = body.get("profile", "standard"), body.get("video_kbps", 0)
         require(isinstance(profile, str) and profile in PROFILES and type(rate) is int and rate in RATES,
                 message="清晰度或码率不正确")
+        frame_rate = body.get("frame_rate")
+        require("frame_rate" not in body or (type(frame_rate) is int and frame_rate in FRAME_RATES),
+                message="点播帧率不正确")
+        audio_kbps = body.get("audio_kbps", DEFAULT_AUDIO_KBPS)
+        require(type(audio_kbps) is int and audio_kbps in PCM_SAMPLE_RATES, message="点播音频码率不正确")
+        allow_adaptive_fps = body.get("allow_adaptive_fps", False)
+        require(type(allow_adaptive_fps) is bool, message="允许降低帧率必须为布尔值")
+        native_aspect = body.get("native_aspect", False)
+        require(type(native_aspect) is bool, message="保留源片比例必须为布尔值")
         source_position = position(body.get("position_seconds", 0))
+        replace = body.get("replace_session")
+        if "replace_session" in body:
+            require(isinstance(replace, str) and re.fullmatch(r"[A-Za-z0-9_-]{24}", replace),
+                    message="播放会话编号无效")
         with self.lock:
-            require(self.current is None or self.current.stopped.is_set(), "playback_busy", "请先停止当前播放", 409)
+            previous = self.current
+            if replace:
+                require(previous is not None and previous.session_id == replace,
+                        "playback_not_found", "原播放会话已变更", 409)
+            elif previous and not previous.stopped.is_set():
+                require(not previous.claimed and time.monotonic() >= previous.deadline,
+                        "playback_busy", "请先停止当前播放", 409)
             raw = self.client.detail_raw(identifier)
             pages = raw.get("pages") or []
             cid = positive(body["cid"] if "cid" in body else raw.get("cid"), "cid")
             part = next((part for part in pages if part.get("cid") == cid), None)
             require(part is not None, "cid_mismatch", "该分P不属于所选视频")
             seconds = positive(part.get("duration"), "duration", 86400)
-            require(source_position < seconds and seconds - source_position <= 3600,
-                    "duration_limit", "当前支持从所选位置连续播放最多一小时", 422)
-            self.current = Playback(self, raw, cid, profile, rate, source_position, seconds)
+            require(source_position < seconds, "invalid_position", "播放位置已超出该分P时长", 422)
+            if previous and not previous.stopped.is_set():
+                previous.stop()
+            self.current = Playback(self, raw, cid, profile, rate, source_position, seconds,
+                                    allow_adaptive_fps, native_aspect, frame_rate, audio_kbps)
             return self.current.public()
 
     def get(self, identifier):

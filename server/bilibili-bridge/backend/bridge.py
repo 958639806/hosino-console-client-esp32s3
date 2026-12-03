@@ -23,11 +23,20 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 from bili import BiliClient
+from catalog import get_anime_schedule, get_hot_search
 from common import ApiError, page, private_directory, private_read, require
+from danmaku import get_danmaku
+from extras import EXTRA_ACCOUNT_ROUTES, EXTRA_ROUTES, ExtraFeatures
+from interactions import ACTION_ROUTES, VIDEO_INTERACTIONS, Interactions
+from live_playback import LiveManager, ROUTE as LIVE_PLAYBACK
+from offline import OfflineManager
 from playback import PlaybackManager
+from watch import WATCH_ACCOUNT_POST_ROUTES, WATCH_ACCOUNT_ROUTES, WATCH_ROUTES, WatchFeatures
 
 VERSION = "0.1.0"
-ACCOUNT_ROUTES = {"/v1/auth/qr", "/v1/auth/logout", "/v1/me", "/v1/folders", "/v1/favorites", "/v1/favorite"}
+ACCOUNT_ROUTES = WATCH_ACCOUNT_ROUTES | EXTRA_ACCOUNT_ROUTES | ACTION_ROUTES | {
+    "/v1/auth/qr", "/v1/auth/logout", "/v1/me", "/v1/folders", "/v1/favorites", "/v1/favorite"
+}
 
 
 class BridgeServer(ThreadingHTTPServer):
@@ -67,20 +76,44 @@ class Application:
         self.token, self.trusted_tls_proxy = token, trusted_tls_proxy
         self.state_dir = private_directory(state_dir)
         self.client = client or BiliClient(self.state_dir / "cookies.json")
+        self.watch = WatchFeatures(self.client)
+        self.extras = ExtraFeatures(self.client, self.watch)
+        self.interactions = Interactions(self.client)
         work = private_directory(self.state_dir / "work")
         self.playbacks = PlaybackManager(self.client, ffmpeg, ffprobe, work)
+        self.live = LiveManager(self.client, ffmpeg)
+        self.media_lock = threading.RLock()
+        self.offline = OfflineManager(self.client, ffmpeg, ffprobe, private_directory(self.state_dir / "offline"))
 
     def dispatch(self, method, path, query, body):
         client = self.client
         if method == "GET" and path == "/v1/health":
             return {"version": VERSION, "source_session_ready": client.ready,
-                    "account_logged_in": client.verified_logged_in}
+                    "account_logged_in": client.verified_logged_in,
+                    "capabilities": {"adaptive_video_fps": True, "native_video_aspect": True,
+                                     "vod_stream_options": True, "vod_fast_control": True, "comment_publish": True,
+                                     "watch_extras": True, "video_interactions": list(VIDEO_INTERACTIONS),
+                                     "offline_download": True, "offline_stream_options": True, "live_playback": True}}
         if method == "GET" and path == "/v1/feed":
             return client.feed(page(query.get("page", "1")))
         if method == "GET" and path == "/v1/search":
             return client.search(query.get("q", ""), page(query.get("page", "1")))
         if method == "GET" and path == "/v1/video":
             return client.detail(query.get("bvid"))
+        if method == "GET" and path == "/v1/danmaku":
+            return get_danmaku(query)
+        if method == "GET" and path == "/v1/hot-search":
+            return get_hot_search(query)
+        if method == "GET" and path == "/v1/anime-schedule":
+            return get_anime_schedule(query)
+        if path in WATCH_ROUTES:
+            return self.watch.dispatch(method, path, query, body)
+        if path in EXTRA_ROUTES:
+            return self.extras.dispatch(method, path, query, body)
+        if path in ACTION_ROUTES:
+            return self.interactions.dispatch(method, path, query, body)
+        if path == "/v1/offline" or path.startswith("/v1/offline/"):
+            return self.offline.dispatch(method, path, query, body)
         if method == "POST" and path == "/v1/auth/qr":
             require(not body, message="二维码请求不需要额外参数")
             return client.qr_new()
@@ -88,8 +121,9 @@ class Application:
             return client.qr_poll(query.get("login_id", ""))
         if method == "POST" and path == "/v1/auth/logout":
             require(not body, message="退出请求不需要额外参数")
-            self.playbacks.stop()
-            return client.logout()
+            with self.media_lock:
+                self.stop_media()
+                return client.logout()
         if method == "GET" and path == "/v1/me":
             return client.me()
         if method == "GET" and path == "/v1/folders":
@@ -101,12 +135,42 @@ class Application:
             return client.favorite(body["bvid"], body["folder_id"], body["action"])
         if path == "/v1/playbacks":
             if method == "POST":
-                return self.playbacks.create(body)
+                with self.media_lock:
+                    result = self.playbacks.create(body)
+                    self.live.stop()
+                    if query.get("wait_ready") != "1":
+                        return result
+                    job = self.playbacks.get(result["session_id"])
+                # Let Stop or another control request acquire the media lock
+                # while the sample encoder is working.
+                job.ready.wait(6)
+                return job.public()
             if method == "GET":
-                return self.playbacks.get(query.get("session_id", "")).public()
+                job = self.playbacks.get(query.get("session_id", ""))
+                if query.get("wait_ready") == "1":
+                    job.ready.wait(3)
+                return job.public()
             if method == "DELETE":
                 return self.playbacks.stop(query.get("session_id", ""))
+        if path == LIVE_PLAYBACK:
+            if method == "POST":
+                require(not query, message="直播创建请求不需要查询参数")
+                with self.media_lock:
+                    result = self.live.create(body)
+                    self.playbacks.stop()
+                    return result
+            require(set(query) == {"session_id"}, message="请选择直播播放会话")
+            if method == "GET":
+                return self.live.get(query["session_id"]).public()
+            if method == "DELETE":
+                return self.live.stop(query["session_id"])
         raise ApiError("not_found", "接口不存在", 404)
+
+    def stop_media(self):
+        with self.media_lock:
+            self.live.stop()
+            self.playbacks.stop()
+            self.offline.stop()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -154,7 +218,9 @@ class Handler(BaseHTTPRequestHandler):
             query = {key: values[0] for key, values in query_values.items()}
             # No device secrets in URLs, even if the bearer header is also valid.
             require(not any(key.lower() in {"token", "authorization", "cookie", "url"} for key in query), message="查询参数不受支持")
-            if path in ACCOUNT_ROUTES:
+            offline = path == "/v1/offline" or path.startswith("/v1/offline/")
+            followed_live = path == "/v1/live-list" and query.get("scope") == "following"
+            if path in ACCOUNT_ROUTES or offline or followed_live or (self.command == "POST" and path in WATCH_ACCOUNT_POST_ROUTES):
                 require(app.trusted_tls_proxy and self.headers.get("X-Forwarded-Proto", "").lower() == "https",
                         "https_required", "账户功能需要通过HTTPS安全连接", 403)
             body = {}
@@ -173,7 +239,13 @@ class Handler(BaseHTTPRequestHandler):
                 require(isinstance(body, dict), message="请求需要JSON对象")
             if self.command == "GET" and path.startswith("/v1/streams/"):
                 require(not query and not self.headers.get("Range"), message="生成中的视频不支持字节跳转")
-                app.playbacks.get(path.removeprefix("/v1/streams/")).stream(self)
+                identifier = path.removeprefix("/v1/streams/")
+                manager = app.live if identifier.startswith("live_") else app.playbacks
+                manager.get(identifier).stream(self)
+                return
+            if self.command == "GET" and offline and path.endswith("/file"):
+                require(not query, message="离线文件不接受查询参数")
+                app.offline.stream(path, self, self.headers.get_all("Range", ()))
                 return
             result = app.dispatch(self.command, path, query, body)
             self.json_reply(200, {"ok": True, "data": result})
@@ -221,7 +293,7 @@ def main():
         os.nice(10)
 
     def shutdown(*_):
-        app.playbacks.stop()
+        app.stop_media()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, shutdown)
@@ -230,7 +302,7 @@ def main():
     try:
         server.serve_forever()
     finally:
-        app.playbacks.stop()
+        app.stop_media()
         server.server_close()
     return 0
 

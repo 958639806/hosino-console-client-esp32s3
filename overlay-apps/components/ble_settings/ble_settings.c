@@ -3,12 +3,17 @@
  * All public operations are asynchronous; no callback touches an LVGL object.
  */
 #include "ble_settings.h"
+#include "hosino_ble_mouse.h"
+#include "mouse_service.h"
 
 #include <string.h>
 #include "sdkconfig.h"
+#include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "host/ble_gap.h"
@@ -21,7 +26,9 @@
 
 static const char *TAG = "ble_settings";
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
-static ble_settings_snapshot_t s_snapshot = {.state = BLE_SETTINGS_OFF, .revision = 1};
+/* Discovery snapshots are only used from tasks while caches are enabled.
+ * Keep this 1460-byte name/result table away from controller DMA memory. */
+static EXT_RAM_BSS_ATTR ble_settings_snapshot_t s_snapshot;
 static TaskHandle_t s_worker;
 static bool s_worker_starting;
 static bool s_ready;
@@ -34,7 +41,23 @@ static bool s_stop_timed_out;
 static StaticSemaphore_t s_host_exited_storage;
 static SemaphoreHandle_t s_host_exited;
 
-static void wake_worker(void)
+static bool controller_memory_available(void)
+{
+    /* The S3 profile consumed 34,616..34,740 DMA bytes from pre-init to sync;
+     * the least contiguous space at a verified successful start was 21 KiB.
+     * Stay inside that measured range because the controller's EMI reset can
+     * assert before returning a recoverable allocation error. */
+    const unsigned dma_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+    const unsigned byte_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t dma = heap_caps_get_free_size(dma_caps);
+    const size_t largest = heap_caps_get_largest_free_block(dma_caps);
+    const size_t internal = heap_caps_get_free_size(byte_caps);
+    ESP_LOGI(TAG, "radio startup: internal=%u dma=%u largest_dma=%u", (unsigned)internal,
+             (unsigned)dma, (unsigned)largest);
+    return dma >= 36 * 1024 && largest >= 21 * 1024;
+}
+
+void ble_settings_wake_worker(void)
 {
     portENTER_CRITICAL(&s_lock);
     TaskHandle_t worker = s_worker;
@@ -53,6 +76,7 @@ static void set_error(int error, bool restart_required)
     s_snapshot.restart_required = s_snapshot.restart_required || restart_required;
     s_snapshot.state = BLE_SETTINGS_ERROR;
     s_snapshot.requested_enabled = false;
+    mouse_service_fail(error);
     s_scan_requested = false;
     s_accept_reports = false;
     ++s_snapshot.revision;
@@ -138,6 +162,7 @@ static void on_reset(int reason)
     ESP_LOGW(TAG, "NimBLE host reset: %d", reason);
     portENTER_CRITICAL(&s_lock);
     s_ready = false;
+    mouse_service_reset();
     s_accept_reports = false;
     s_snapshot.scanning = false;
     s_snapshot.enabled = false;
@@ -154,7 +179,7 @@ static void on_sync(void)
 {
     portENTER_CRITICAL(&s_lock);
     const bool stopping = s_stop_deadline != 0 || s_snapshot.restart_required ||
-                          !s_snapshot.requested_enabled;
+                          !(s_snapshot.requested_enabled || mouse_service_requested());
     portEXIT_CRITICAL(&s_lock);
     if (stopping) return;
     const int result = ble_hs_util_ensure_addr(0);
@@ -164,7 +189,8 @@ static void on_sync(void)
     }
     portENTER_CRITICAL(&s_lock);
     /* The worker/observer may have entered shutdown during ensure_addr(). */
-    if (s_stop_deadline != 0 || s_snapshot.restart_required || !s_snapshot.requested_enabled) {
+    if (s_stop_deadline != 0 || s_snapshot.restart_required ||
+        !(s_snapshot.requested_enabled || mouse_service_requested())) {
         portEXIT_CRITICAL(&s_lock);
         return;
     }
@@ -174,7 +200,10 @@ static void on_sync(void)
     s_snapshot.state = BLE_SETTINGS_READY;
     ++s_snapshot.revision;
     portEXIT_CRITICAL(&s_lock);
-    wake_worker();
+    const unsigned caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
+    ESP_LOGI(TAG, "radio ready: dma=%u largest_dma=%u",
+             (unsigned)heap_caps_get_free_size(caps), (unsigned)heap_caps_get_largest_free_block(caps));
+    ble_settings_wake_worker();
 }
 
 static void host_task(void *argument)
@@ -197,7 +226,7 @@ static void worker_task(void *argument)
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
         portENTER_CRITICAL(&s_lock);
-        const bool desired = s_snapshot.requested_enabled;
+        const bool desired = s_snapshot.requested_enabled || mouse_service_requested();
         const bool ready = s_ready;
         const bool fault = s_snapshot.restart_required;
         const bool timed_out = initialized && !ready && esp_timer_get_time() >= s_sync_deadline;
@@ -215,6 +244,10 @@ static void worker_task(void *argument)
                 set_error(result, false);
                 continue;
             }
+            if (!controller_memory_available()) {
+                set_error(ESP_ERR_NO_MEM, false);
+                continue;
+            }
             result = nimble_port_init();
             if (result != ESP_OK) {
                 /* IDF rolls back the controller but may leave earlier host/NPL
@@ -226,6 +259,13 @@ static void worker_task(void *argument)
             initialized = true;
             ble_hs_cfg.reset_cb = on_reset;
             ble_hs_cfg.sync_cb = on_sync;
+            const int register_rc = mouse_service_register();
+            if (register_rc != 0) {
+                const esp_err_t cleanup = nimble_port_deinit();
+                initialized = cleanup != ESP_OK;
+                set_error(cleanup != ESP_OK ? cleanup : register_rc, initialized);
+                continue;
+            }
             (void)xSemaphoreTake(s_host_exited, 0);
             if (xTaskCreatePinnedToCore(host_task, "hosino_ble_host",
                     CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, NULL, configMAX_PRIORITIES - 4,
@@ -251,6 +291,7 @@ static void worker_task(void *argument)
             ++s_snapshot.revision;
             portEXIT_CRITICAL(&s_lock);
             int result = 0;
+            mouse_service_quiesce();
             if (host_created) {
                 /* This IDF API can wait forever internally. get_snapshot()
                  * observes the overall deadline independently; it never kills
@@ -290,6 +331,7 @@ static void worker_task(void *argument)
         }
 
         if (!initialized || !ready) continue;
+        mouse_service_poll();
         portENTER_CRITICAL(&s_lock);
         const bool cancel = s_cancel_requested;
         s_cancel_requested = false;
@@ -321,8 +363,10 @@ static void worker_task(void *argument)
         }
         portEXIT_CRITICAL(&s_lock);
         if (scan) {
-            uint8_t address_type = 0;
-            int result = ble_hs_id_infer_auto(0, &address_type);
+            /* Mouse pairing slots install a random identity for advertising.
+             * Keep Settings discovery on the board's original public address. */
+            const uint8_t address_type = BLE_OWN_ADDR_PUBLIC;
+            int result = ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, NULL, NULL);
             const struct ble_gap_disc_params params = {
                 .itvl = 160, .window = 48, .filter_policy = 0,
                 .limited = 0, .passive = 0, .filter_duplicates = 1,
@@ -348,7 +392,18 @@ static esp_err_t ensure_worker(void)
     s_worker_starting = true;
     portEXIT_CRITICAL(&s_lock);
     TaskHandle_t worker = NULL;
-    const BaseType_t result = xTaskCreate(worker_task, "ble_settings", 4096, NULL, 3, &worker);
+    BaseType_t result = pdFAIL;
+#if CONFIG_ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP
+    /* Unlike PSRAM, S3 RTC FAST is byte-accessible internal RAM when caches
+     * are disabled. This resident worker runs NVS code, but its stack never
+     * needs DMA; prefer RTC over scarce DMA-capable DRAM. */
+    const unsigned rtc_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_RTCRAM | MALLOC_CAP_8BIT;
+    if (heap_caps_get_largest_free_block(rtc_caps) >= 4096) {
+        result = xTaskCreatePinnedToCoreWithCaps(worker_task, "ble_settings", 4096, NULL,
+                                                 3, &worker, tskNO_AFFINITY, rtc_caps);
+    }
+#endif
+    if (result != pdPASS) result = xTaskCreate(worker_task, "ble_settings", 4096, NULL, 3, &worker);
     portENTER_CRITICAL(&s_lock);
     s_worker = worker;
     s_worker_starting = false;
@@ -376,12 +431,39 @@ esp_err_t ble_settings_set_enabled(bool enabled)
     s_accept_reports = false;
     s_cancel_requested = true;
     if (enabled && !s_snapshot.enabled) s_snapshot.state = BLE_SETTINGS_STARTING;
-    if (!enabled && s_snapshot.enabled) s_snapshot.state = BLE_SETTINGS_STOPPING;
+    if (!enabled && s_snapshot.enabled && !mouse_service_requested()) s_snapshot.state = BLE_SETTINGS_STOPPING;
     if (!enabled && s_worker == NULL) s_snapshot.state = BLE_SETTINGS_OFF;
     ++s_snapshot.revision;
     portEXIT_CRITICAL(&s_lock);
-    wake_worker();
+    ble_settings_wake_worker();
     return ESP_OK;
+}
+
+esp_err_t hosino_ble_mouse_start(void)
+{
+    esp_err_t result = ensure_worker();
+    if (result != ESP_OK) return result;
+    portENTER_CRITICAL(&s_lock);
+    if (s_snapshot.restart_required) {
+        portEXIT_CRITICAL(&s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    mouse_service_request(true);
+    if (!s_snapshot.enabled && !s_stop_deadline) s_snapshot.state = BLE_SETTINGS_STARTING;
+    s_snapshot.last_error = 0;
+    ++s_snapshot.revision;
+    portEXIT_CRITICAL(&s_lock);
+    ble_settings_wake_worker();
+    return ESP_OK;
+}
+
+void hosino_ble_mouse_stop(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    mouse_service_request(false);
+    ++s_snapshot.revision;
+    portEXIT_CRITICAL(&s_lock);
+    ble_settings_wake_worker();
 }
 
 esp_err_t ble_settings_start_scan(void)
@@ -394,7 +476,7 @@ esp_err_t ble_settings_start_scan(void)
     }
     s_scan_requested = true;
     portEXIT_CRITICAL(&s_lock);
-    wake_worker();
+    ble_settings_wake_worker();
     return ESP_OK;
 }
 
@@ -405,7 +487,7 @@ void ble_settings_cancel_scan(void)
     s_accept_reports = false;
     s_cancel_requested = true;
     portEXIT_CRITICAL(&s_lock);
-    wake_worker();
+    ble_settings_wake_worker();
 }
 
 void ble_settings_get_snapshot(ble_settings_snapshot_t *out)
@@ -417,6 +499,7 @@ void ble_settings_get_snapshot(ble_settings_snapshot_t *out)
         s_stop_timed_out = true;
         s_snapshot.last_error = ESP_ERR_TIMEOUT;
         s_snapshot.restart_required = true;
+        mouse_service_fail(ESP_ERR_TIMEOUT);
         s_snapshot.requested_enabled = false;
         s_snapshot.state = BLE_SETTINGS_ERROR;
         s_scan_requested = false;
@@ -424,5 +507,7 @@ void ble_settings_get_snapshot(ble_settings_snapshot_t *out)
         ++s_snapshot.revision;
     }
     *out = s_snapshot;
+    /* Settings uses revision zero to force its first draw. */
+    out->revision++;
     portEXIT_CRITICAL(&s_lock);
 }

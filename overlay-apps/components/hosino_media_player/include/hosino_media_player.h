@@ -20,14 +20,15 @@ typedef enum {
     HOSINO_MEDIA_PAUSED, HOSINO_MEDIA_STOPPING, HOSINO_MEDIA_STOPPED,
     HOSINO_MEDIA_FINISHED, HOSINO_MEDIA_ERROR
 } hosino_media_state_t;
-/* RGB565 little endian, tightly packed. Borrowed only during callback. Copy it
- * before returning; never retain this pointer or call LVGL from the callback.
+/* RGB565 little endian, tightly packed. Borrowed only during callback unless
+ * hosino_media_exchange_video_frame transfers ownership. Never call LVGL here.
  * ESP_OK also permits an intentional dropped presentation frame. */
 typedef struct {
     const uint8_t *data;
     size_t bytes;
     uint16_t width, height;
     uint32_t stride_bytes;
+    hosino_media_player_handle_t owner; /* Valid during this synchronous callback. */
 } hosino_media_video_frame_t;
 typedef esp_err_t (*hosino_media_video_cb_t)(const hosino_media_video_frame_t *, void *);
 typedef struct {
@@ -41,7 +42,20 @@ typedef struct {
     void *video_ctx;
     /* Explicit managed bridge profile only; zero for local media. */
     uint16_t network_video_width, network_video_height, network_video_fps;
+    /* Independent TF video player with a full-width LVGL canvas on core 0. */
+    bool separate_local_jpeg_core;
+    bool exchange_local_video_frames;
+    uint32_t network_audio_sample_rate; /* Managed PCM16 mono Hz; zero selects the legacy 22050 Hz. */
+    bool optimize_network_vod; /* Bilibili VOD: decode on core 1 with the MCU-aligned RGB565 path. */
+    bool exchange_vod_video_frames; /* Opt in to exchanging managed VOD decode buffers. */
 } hosino_media_player_config_t;
+
+/* Call only from this player's synchronous video callback. On success the
+ * caller owns the source allocation and the decoder owns the previous buffer
+ * (NULL/0 or a 64-byte-aligned, heap_caps_free-compatible PSRAM allocation).
+ * On failure the caller retains its buffer and the frame remains borrowed. */
+bool hosino_media_exchange_video_frame(hosino_media_player_handle_t player,
+                                       const uint8_t *source, size_t expected_bytes, uint8_t **buffer, size_t *capacity);
 typedef struct {
     hosino_media_state_t state;
     esp_err_t last_error;
@@ -61,6 +75,11 @@ typedef struct {
  * Directory enumeration uses a separate short-lived application SD lease. */
 esp_err_t hosino_media_player_create(const hosino_media_player_config_t *, hosino_media_player_handle_t *);
 esp_err_t hosino_media_player_open(hosino_media_player_handle_t, const char *local_path);
+/* Audio-only HTTPS source from the NetEase media CDN, without a device token or SD lease. */
+esp_err_t hosino_media_player_open_ncm(hosino_media_player_handle_t, const char *url);
+/* Audio-only, ticketed HTTPS playback on the fixed NCM relay. GET/Range
+ * requests carry the ticket in the path and no device or account credentials. */
+esp_err_t hosino_media_player_open_ncm_relay(hosino_media_player_handle_t, const char *url);
 /* Managed HTTPS bridge only. Copies strings; Authorization header only.
  * No SD lease, redirects or byte seeking. Online seek starts a new session. */
 esp_err_t hosino_media_player_open_network(hosino_media_player_handle_t, const char *stream_url,

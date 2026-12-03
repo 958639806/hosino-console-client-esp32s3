@@ -12,6 +12,7 @@
 #include <new>
 
 #include "hosino_gravity_app.hpp"
+#include "hosino_imu_lease.h"
 #include "bsp/esp-bsp.h"
 #include "esp_brookesia.hpp"
 #include "esp_log.h"
@@ -40,8 +41,18 @@ constexpr float kMovementScale = 8.0F;
 
 enum class SensorMode { Starting, Calibrating, Ready, ReadyUnsteady, Paused, Missing, ReadError, NoMemory };
 struct MotionSample { float x, y; uint32_t epoch; };
-// Serializes this app's closing/reopening workers, never the shared I2C bus.
 std::atomic<bool> sensor_owned{false};
+}
+
+extern "C" bool hosino_imu_try_acquire(void)
+{
+    bool expected = false;
+    return sensor_owned.compare_exchange_strong(expected, true);
+}
+
+extern "C" void hosino_imu_release(void)
+{
+    sensor_owned.store(false);
 }
 
 struct GravityWorkerState {
@@ -157,13 +168,6 @@ CalibrationResult calibrate(qmi8658_dev_t &imu, GravityWorkerState &state,
 void workerLoop(GravityWorkerState &state)
 {
     bool acquired = false;
-    while (!state.stop.load()) {
-        bool expected = false;
-        if (sensor_owned.compare_exchange_strong(expected, true)) { acquired = true; break; }
-        vTaskDelay(pdMS_TO_TICKS(kSensorPeriodMs));
-    }
-    if (!acquired) return;
-
     qmi8658_dev_t imu{};
     bool initialized = false, enabled = false, calibrated = false, unsteady = false;
     uint32_t completed_request = 0;
@@ -171,13 +175,22 @@ void workerLoop(GravityWorkerState &state)
     int failures = 0;
     while (!state.stop.load()) {
         if (!state.active.load()) {
-            if (enabled) {
-                (void)qmi8658_enable_sensors(&imu, QMI8658_DISABLE_ALL);
-                enabled = false;
+            if (acquired) {
+                releaseDevice(imu, initialized);
+                initialized = enabled = false;
+                hosino_imu_release();
+                acquired = false;
             }
             state.mode.store(SensorMode::Paused);
             vTaskDelay(pdMS_TO_TICKS(kSensorPeriodMs));
             continue;
+        }
+        if (!acquired) {
+            acquired = hosino_imu_try_acquire();
+            if (!acquired) {
+                vTaskDelay(pdMS_TO_TICKS(kSensorPeriodMs));
+                continue;
+            }
         }
         if (!initialized) {
             const uint32_t request = state.recalibrate.load();
@@ -237,8 +250,10 @@ void workerLoop(GravityWorkerState &state)
         }
         vTaskDelay(pdMS_TO_TICKS(kSensorPeriodMs));
     }
-    releaseDevice(imu, initialized);
-    sensor_owned.store(false);
+    if (acquired) {
+        releaseDevice(imu, initialized);
+        hosino_imu_release();
+    }
 }
 
 void workerEntry(void *argument)

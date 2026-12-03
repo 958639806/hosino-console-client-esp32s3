@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib,json,re,zipfile
 
 ROOT=Path(__file__).resolve().parents[2]
-IDF=Path('C:/Users/95863/.codex/builds/hosino-esp32-qspi/esp-idf-v5.5.5')
+IDF=Path(__import__("os").environ["IDF_PATH"])
 baseline=ROOT/'evidence/apps-v23-touch-release-observed'
 def digest(path): return hashlib.sha256(path.read_bytes()).hexdigest()
 def config(text):

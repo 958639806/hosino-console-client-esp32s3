@@ -76,12 +76,13 @@ static inline uint32_t hosino_mjpeg_clock_audio_commit(hosino_mjpeg_clock_t *clo
     return reason;
 }
 
-/* Only called for eligible local MJPEG A/V at normal speed. An explicit valid
+/* Only called for eligible MJPEG A/V at normal speed. An explicit valid
  * bit makes PTS zero a real timestamp. Start/discontinuity always retains a
  * frame; a >1s stall invalidates the clock until fresh PCM arrives.
  */
 static inline hosino_mjpeg_clock_decision_t hosino_mjpeg_clock_decide(
-    hosino_mjpeg_clock_t *clock, uint64_t pts_ms, int64_t now_us, uint32_t frame_ms)
+    hosino_mjpeg_clock_t *clock, uint64_t pts_ms, int64_t now_us, uint32_t frame_ms,
+    bool use_wall_clock)
 {
     hosino_mjpeg_clock_decision_t result = {0};
     if (!clock->audio_valid) return result;
@@ -108,7 +109,9 @@ static inline hosino_mjpeg_clock_decision_t hosino_mjpeg_clock_decide(
     const uint64_t wall_pts = UINT64_MAX - clock->anchor_pts_ms < elapsed_ms
                              ? UINT64_MAX : clock->anchor_pts_ms + elapsed_ms;
     const uint64_t audio_late = clock->audio_pts_ms > pts_ms ? clock->audio_pts_ms - pts_ms : 0;
-    const uint64_t wall_late = wall_pts > pts_ms ? wall_pts - pts_ms : 0;
+    /* VOD can pause both tracks while waiting for input. A frame ahead of
+     * delivered PCM remains useful even when its original wall deadline passed. */
+    const uint64_t wall_late = use_wall_clock && wall_pts > pts_ms ? wall_pts - pts_ms : 0;
     result.late_ms = audio_late > wall_late ? audio_late : wall_late;
     if (result.late_ms > 1000U) {
         hosino_mjpeg_clock_reset(clock);

@@ -43,6 +43,9 @@ void player_data_bus_release(player_data_bus_t **bus);
  *        (e.g. ESP_PLAYER_VIDEO_BLOCK_NUM). Audio ringbuf paths must not call this.
  */
 esp_gmf_err_t player_data_bus_set_lazy_block(player_data_bus_t *bus, uint32_t item_cnt);
+esp_gmf_err_t player_data_bus_enable_exchange(player_data_bus_t *bus);
+bool player_data_bus_exchange_frame(player_data_bus_t *bus, const uint8_t *source, size_t expected_bytes,
+                                    uint8_t **replacement, size_t *capacity);
 
 /**
  * @brief  Create or grow the inner block bus so one slot is at least `item_size` bytes

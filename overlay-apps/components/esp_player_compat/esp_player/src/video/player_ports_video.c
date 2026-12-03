@@ -168,6 +168,15 @@ _rec_dec_video_in_frame:
                     stream->video_side->track_info.video_info.format == ESP_FOURCC_MJPG,
                     stream->av_mask == ESP_PLAYER_MASK_AV,
                     stream->audio_side && player_audio_track_idx(stream) >= 0);
+                if (local_mjpeg_av && !stream->hosino_managed_mjpeg_http) {
+                    // A full local frame queue can keep the software decoder runnable
+                    // for seconds. Leave a brief idle slot between frames on its core.
+                    const TickType_t now = xTaskGetTickCount();
+                    if (now - stream->video_side->last_decoder_yield >= pdMS_TO_TICKS(250)) {
+                        stream->video_side->last_decoder_yield = now;
+                        vTaskDelay(1 + pdMS_TO_TICKS(1));
+                    }
+                }
                 decode_frame = local_mjpeg_av
                                ? player_sync_local_mjpeg_decode_frame(stream->sync_handle, load->pts,
                                    stream->video_side->track_info.video_info.fps)

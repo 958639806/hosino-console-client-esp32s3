@@ -41,9 +41,8 @@ typedef struct {
     ble_settings_device_t devices[BLE_SETTINGS_MAX_DEVICES];
 } ble_settings_snapshot_t;
 
-/* Nonblocking requests. The service starts disabled, owns the sole NimBLE
- * instance, and serializes its lifetime on a background worker. No NVS erase,
- * connections, pairing, advertising, classic audio, or PAN are performed. */
+/* The Settings switch acquires a discovery lease on the shared NimBLE worker.
+ * The mouse app has a separate peripheral lease. Runtime starts radio-off. */
 esp_err_t ble_settings_set_enabled(bool enabled);
 esp_err_t ble_settings_start_scan(void);
 void ble_settings_cancel_scan(void);

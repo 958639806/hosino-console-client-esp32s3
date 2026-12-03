@@ -12,7 +12,7 @@ import tempfile
 
 ROOT=Path(__file__).resolve().parents[2]
 TCC=ROOT/'tests/fatfs_dual_format/.tools/tcc-0.9.27/tcc/tcc.exe'
-IDF=Path('C:/Users/95863/.codex/builds/hosino-esp32-qspi/esp-idf-v5.5.5')
+IDF=Path(__import__("os").environ["IDF_PATH"])
 
 def section(source, name):
     return source.split('// HOST_'+name+'_BEGIN',1)[1].split('// HOST_'+name+'_END',1)[0].split('\n',1)[1]

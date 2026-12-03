@@ -43,6 +43,10 @@ void hosino_buttons_set_active(bool active);
  */
 bool hosino_buttons_take_event(hosino_button_event_t *event);
 
+/* Debounced level for click-and-drag clients; a key held before activation
+ * or across a sampling gap must first be released. Does not consume events. */
+bool hosino_buttons_is_pressed(hosino_button_id_t button);
+
 #ifdef __cplusplus
 }
 #endif

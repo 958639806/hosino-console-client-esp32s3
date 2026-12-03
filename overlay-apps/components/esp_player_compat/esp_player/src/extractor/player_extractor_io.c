@@ -12,6 +12,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_gmf_io.h"
+#if CONFIG_ESP_PLAYER_ENABLE_HTTP_IO
+#include "esp_gmf_io_http.h"
+#endif
 
 #include "player_stream.h"
 #include "player_extractor_io.h"
@@ -192,14 +195,9 @@ int _extractor_managed_seek(uint32_t position, void *ctx)
 }
 /* HOST_MANAGED_INPUT_END */
 
-int _extractor_read(void *buffer, uint32_t size, void *ctx)
+static int player_extract_from_io(void *buffer, uint32_t size, void *ctx)
 {
     esp_player_stream_t *stream = (esp_player_stream_t *)ctx;
-    if (player_ensure_input_open(stream) != ESP_PLAYER_ERR_OK) {
-        return -1;
-    }
-    if (stream->hosino_managed_mjpeg_http)
-        return player_managed_read(buffer,size,stream,esp_timer_get_time()+PLAYER_MANAGED_READ_US);
     esp_gmf_payload_t load = {0};
     uint32_t pos = 0;
     uint64_t pace_pts = 0;
@@ -258,13 +256,30 @@ _read_done:
     return ret == ESP_GMF_IO_OK ? load.valid_size : -1;
 }
 
+int _extractor_read(void *buffer, uint32_t size, void *ctx)
+{
+    esp_player_stream_t *stream = (esp_player_stream_t *)ctx;
+    if (player_ensure_input_open(stream) != ESP_PLAYER_ERR_OK) return -1;
+    if (stream->hosino_managed_mjpeg_http)
+        return player_managed_read(buffer,size,stream,esp_timer_get_time()+PLAYER_MANAGED_READ_US);
+#if CONFIG_ESP_PLAYER_ENABLE_HTTP_IO
+    return hosino_gmf_io_read_cached(stream->input_handle,buffer,size,player_extract_from_io,ctx);
+#else
+    return player_extract_from_io(buffer,size,ctx);
+#endif
+}
+
 int _extractor_seek(uint32_t position, void *ctx)
 {
     esp_player_stream_t *stream = (esp_player_stream_t *)ctx;
     if (player_ensure_input_open(stream) != ESP_PLAYER_ERR_OK) {
         return -1;
     }
+#if CONFIG_ESP_PLAYER_ENABLE_HTTP_IO
+    esp_gmf_err_t ret = hosino_gmf_io_seek(stream->input_handle, position);
+#else
     esp_gmf_err_t ret = esp_gmf_io_seek(stream->input_handle, position);
+#endif
     return ret == ESP_GMF_ERR_OK ? 0 : -1;
 }
 

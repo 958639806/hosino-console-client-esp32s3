@@ -16,6 +16,7 @@
 #include "esp_extractor.h"
 
 #include "player_helper.h"
+#include "hosino_network_policy.h"
 #include "player_extractor.h"
 
 static const char *TAG = "ESP_PLAYER_HELPER";
@@ -112,7 +113,7 @@ esp_player_err_t player_format_from_codec_name(const char *name, esp_player_form
 esp_player_err_t player_get_favor_type(const char *url, esp_player_format_t *format)
 {
     if (url == NULL || format == NULL) {
-        ESP_LOGE(TAG, "Invalid argument. url: %s, format: %p", url ? url : "(null)", format);
+        ESP_LOGE(TAG, "Invalid argument. url: %s, format: %p", hosino_media_log_uri(url), format);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
     const char *query = strchr(url, '?');
@@ -128,11 +129,20 @@ esp_player_err_t player_get_favor_type(const char *url, esp_player_format_t *for
         }
     }
     if (dot == NULL) {
-        ESP_LOGE(TAG, "Invalid argument. url: %s, format: %p", url, format);
+        ESP_LOGE(TAG, "Invalid argument. url: %s, format: %p", hosino_media_log_uri(url), format);
         return ESP_PLAYER_ERR_INVALID_ARG;
     }
-    const char *ext = dot;
-    if ((url_len - (size_t)(ext - url)) == 4 && strncasecmp(ext, ".pcm", 4) == 0) {
+    /* The HTTP reader keeps the signed query. Use only the path extension
+     * to select the extractor. */
+    char ext[sizeof(".flac")];
+    const size_t ext_len = url_len - (size_t)(dot - url);
+    if (ext_len >= sizeof(ext)) {
+        *format = ESP_PLAYER_FORMAT_NONE;
+        return ESP_PLAYER_ERR_OK;
+    }
+    memcpy(ext, dot, ext_len);
+    ext[ext_len] = '\0';
+    if (strcasecmp(ext, ".pcm") == 0) {
         *format = (esp_player_format_t)ESP_EXTRACTOR_TYPE_RAW;
         return ESP_PLAYER_ERR_OK;
     }
@@ -159,7 +169,7 @@ esp_player_err_t player_get_favor_type(const char *url, esp_player_format_t *for
     } else if (strcasecmp(ext, ".amr") == 0) {
         *format = ESP_FOURCC_AMRNB;
     } else {
-        ESP_LOGI(TAG, "Unsupported format: %s", ext);
+        ESP_LOGI(TAG, "Unsupported format: %s", hosino_media_log_local_path(url) ? ext : "(redacted)");
         *format = ESP_PLAYER_FORMAT_NONE;
     }
     return ESP_PLAYER_ERR_OK;

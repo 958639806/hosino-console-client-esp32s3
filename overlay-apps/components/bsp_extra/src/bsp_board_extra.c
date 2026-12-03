@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -21,6 +22,7 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "bsp/esp-bsp.h"
 #include "bsp_board_extra.h"
@@ -33,12 +35,25 @@ static esp_codec_dev_handle_t record_dev_handle;
 
 static bool _is_audio_init = false;
 static bool _is_player_init = false;
-static int _volume_intensity = CODEC_DEFAULT_VOLUME;
+static atomic_int _volume_intensity = CODEC_DEFAULT_VOLUME;
 static audio_player_cb_t _audio_callback = NULL;
 static void *_audio_callback_user_data = NULL;
 static char _audio_file_path[256];
 static portMUX_TYPE _audio_session_mux = portMUX_INITIALIZER_UNLOCKED;
 static bsp_extra_audio_owner_t _audio_session_owner = BSP_EXTRA_AUDIO_OWNER_NONE;
+static StaticSemaphore_t _codec_mutex_storage;
+static SemaphoreHandle_t _codec_mutex;
+
+/* Settings can change volume while a worker replaces the codec handles. */
+static void lock_codec_handles(void)
+{
+    portENTER_CRITICAL(&_audio_session_mux);
+    if (_codec_mutex == NULL) {
+        _codec_mutex = xSemaphoreCreateMutexStatic(&_codec_mutex_storage);
+    }
+    portEXIT_CRITICAL(&_audio_session_mux);
+    xSemaphoreTake(_codec_mutex, portMAX_DELAY);
+}
 
 
 /**************************************************************************************************
@@ -227,7 +242,7 @@ esp_err_t bsp_extra_i2s_write(void *audio_buffer, size_t len, size_t *bytes_writ
 
 esp_err_t bsp_extra_codec_set_fs(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode_t ch)
 {
-    ESP_RETURN_ON_FALSE(play_dev_handle && record_dev_handle, ESP_ERR_INVALID_STATE,
+    ESP_RETURN_ON_FALSE(play_dev_handle, ESP_ERR_INVALID_STATE,
                         TAG, "Codec is not initialized");
     ESP_RETURN_ON_ERROR(bsp_extra_codec_dev_stop(), TAG, "Close codec devices failed");
 
@@ -333,10 +348,11 @@ esp_err_t bsp_extra_codec_volume_set(int volume, int *volume_set)
     ESP_RETURN_ON_FALSE(volume >= 0 && volume <= 100, ESP_ERR_INVALID_ARG, TAG, "Invalid volume");
     // Settings may be opened before any audio app. Cache the preference until
     // the first codec session, without initializing microphones in Settings.
-    if (play_dev_handle) {
-        ESP_RETURN_ON_ERROR(esp_codec_dev_set_out_vol(play_dev_handle, volume), TAG, "Set Codec volume failed");
-    }
-    _volume_intensity = volume;
+    lock_codec_handles();
+    const esp_err_t ret = play_dev_handle ? esp_codec_dev_set_out_vol(play_dev_handle, volume) : ESP_OK;
+    if (ret == ESP_OK) _volume_intensity = volume;
+    xSemaphoreGive(_codec_mutex);
+    ESP_RETURN_ON_ERROR(ret, TAG, "Set Codec volume failed");
 
     if (volume_set) {
         *volume_set = volume;
@@ -384,13 +400,18 @@ esp_err_t bsp_extra_codec_dev_resume(void)
     return bsp_extra_codec_set_fs(CODEC_DEFAULT_SAMPLE_RATE, CODEC_DEFAULT_BIT_WIDTH, CODEC_DEFAULT_CHANNEL);
 }
 
-esp_err_t bsp_extra_codec_init(void)
+static esp_err_t init_codec_mode_locked(bool speaker_only)
 {
     if (_is_audio_init) {
-        return ESP_OK;
+        if ((record_dev_handle == NULL) == speaker_only) return ESP_OK;
+        /* The board owns both opaque handles and destroys them when changing
+         * channel direction. Clear these aliases even if deletion must retry. */
+        _is_audio_init = false;
+        play_dev_handle = NULL;
+        record_dev_handle = NULL;
     }
 
-    esp_err_t ret = hosino_audio_init_voice_24k();
+    esp_err_t ret = speaker_only ? hosino_audio_init_speaker_only() : hosino_audio_init_voice_24k();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Initialize 2.16 stereo STD audio bus failed: %s", esp_err_to_name(ret));
         return ret;
@@ -402,19 +423,14 @@ esp_err_t bsp_extra_codec_init(void)
         goto cleanup;
     }
 
-    record_dev_handle = hosino_audio_codec_microphone_init();
-    if (!record_dev_handle) {
-        ret = ESP_FAIL;
-        goto cleanup;
-    }
-
-    ret = bsp_extra_codec_set_fs(
-        CODEC_DEFAULT_SAMPLE_RATE,
-        CODEC_DEFAULT_BIT_WIDTH,
-        CODEC_DEFAULT_CHANNEL
-    );
-    if (ret != ESP_OK) {
-        goto cleanup;
+    if (!speaker_only) {
+        record_dev_handle = hosino_audio_codec_microphone_init();
+        if (!record_dev_handle) {
+            ret = ESP_FAIL;
+            goto cleanup;
+        }
+        ret = bsp_extra_codec_set_fs(CODEC_DEFAULT_SAMPLE_RATE, CODEC_DEFAULT_BIT_WIDTH, CODEC_DEFAULT_CHANNEL);
+        if (ret != ESP_OK) goto cleanup;
     }
 
     _is_audio_init = true;
@@ -431,6 +447,27 @@ cleanup:
     play_dev_handle = NULL;
     record_dev_handle = NULL;
     return ret;
+}
+
+static esp_err_t init_codec_mode(bool speaker_only)
+{
+    lock_codec_handles();
+    const esp_err_t result = init_codec_mode_locked(speaker_only);
+    xSemaphoreGive(_codec_mutex);
+    return result;
+}
+
+esp_err_t bsp_extra_codec_init(void)
+{
+    return init_codec_mode(false);
+}
+
+esp_err_t bsp_extra_codec_init_speaker_only(void)
+{
+    ESP_RETURN_ON_FALSE(bsp_extra_audio_session_get_owner() == BSP_EXTRA_AUDIO_OWNER_VIDEO,
+                        ESP_ERR_INVALID_STATE, TAG, "Video audio session required");
+    /* An existing legacy player retains its shared codec handles. */
+    return init_codec_mode(!_is_player_init);
 }
 
 esp_err_t bsp_extra_player_init(void)

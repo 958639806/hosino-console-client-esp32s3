@@ -464,10 +464,15 @@ bool StatusBar::setBatteryPercent(bool charge_flag, int percent) const
 
     const bool valid_percent = (percent >= 0 && percent <= 100);
     if (_data.flags.enable_battery_label && (_battery_label != nullptr)) {
+        char text[sizeof("100%")];
         if (valid_percent) {
-            lv_label_set_text_fmt(_battery_label.get(), "%d%%", percent);
+            lv_snprintf(text, sizeof(text), "%d%%", percent);
         } else {
-            lv_label_set_text(_battery_label.get(), "--%");
+            lv_strcpy(text, "--%");
+        }
+        const char *displayed = lv_label_get_text(_battery_label.get());
+        if (!displayed || lv_strcmp(displayed, text) != 0) {
+            lv_label_set_text(_battery_label.get(), text);
         }
     }
 

@@ -37,6 +37,9 @@
 static portMUX_TYPE s_frame_lock = portMUX_INITIALIZER_UNLOCKED;
 static lv_display_t *s_target_display;
 static uint32_t s_completed_frames;
+#ifdef HOSINO_TE_ASYNC
+static lv_display_t *s_te_display;
+#endif
 
 /* All remaining state is used only by the GUI task with its lock held. */
 static lv_obj_t *s_label;
@@ -55,6 +58,24 @@ void hosino_perf_overlay_get_snapshot(uint32_t *completed_frames, int64_t *time_
     *time_us = esp_timer_get_time();
 }
 
+#ifdef HOSINO_TE_ASYNC
+void hosino_perf_overlay_set_te_presenter(lv_display_t *disp)
+{
+    portENTER_CRITICAL(&s_frame_lock);
+    s_te_display = disp;
+    portEXIT_CRITICAL(&s_frame_lock);
+}
+
+void hosino_perf_overlay_te_presented(lv_display_t *disp)
+{
+    portENTER_CRITICAL(&s_frame_lock);
+    if (disp != NULL && disp == s_te_display && disp == s_target_display) {
+        ++s_completed_frames;
+    }
+    portEXIT_CRITICAL(&s_frame_lock);
+}
+#endif
+
 LV_ATTRIBUTE_FLUSH_READY void __real_lv_display_flush_ready(lv_display_t *disp);
 
 LV_ATTRIBUTE_FLUSH_READY void __wrap_lv_display_flush_ready(lv_display_t *disp)
@@ -66,7 +87,11 @@ LV_ATTRIBUTE_FLUSH_READY void __wrap_lv_display_flush_ready(lv_display_t *disp)
      * allocation, logging, division, or time sampling. Driver error-release
      * paths can also notify completion: this is UI FPS, not optical scan Hz. */
     portENTER_CRITICAL_SAFE(&s_frame_lock);
-    if (s_target_display != NULL && disp == s_target_display && is_last) {
+    bool count_frame = s_target_display != NULL && disp == s_target_display && is_last;
+#ifdef HOSINO_TE_ASYNC
+    count_frame = count_frame && disp != s_te_display;
+#endif
+    if (count_frame) {
         ++s_completed_frames;
     }
     portEXIT_CRITICAL_SAFE(&s_frame_lock);

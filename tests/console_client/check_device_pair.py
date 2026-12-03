@@ -137,7 +137,7 @@ auth=s[s.index('if (override_cookie)'):s.index('esp_http_client_config_t cfg')]
 assert 'else if (device_mode && device_record.token[0])' in auth and 'else {' in auth
 deny=s[s.index('if (response.status == 401)'):s.index('if (result != ESP_OK)')]
 assert 'device_token_invalid' in deny and 'device_token_expired' in deny and 'forget_device(g, false)' in deny
-assert 'https://hosino.ume.wiki/pair.html' in s
+assert 'https://console.example.com/pair.html' in s
 with tempfile.TemporaryDirectory(prefix='hs-pair-v19-',dir='C:/esp/hosino-qspi') as folder:
     p=Path(folder);(p/'test.c').write_text(code,'utf-8');compiler=R/'tests/fatfs_dual_format/.tools/tcc-0.9.27/tcc/tcc.exe'
     subprocess.run([str(compiler),str(p/'test.c'),'-o',str(p/'test.exe')],check=True)

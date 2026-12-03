@@ -3,6 +3,7 @@
 #include "sdkconfig.h"
 #include "media_profile.h"
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include "esp_video_dec_default.h"
 #include "esp_video_dec_reg.h"
 #include "esp_video_dec_mjpeg.h"
+#include "local_mjpeg.h"
 #include "esp_gmf_video_dec.h"
 #include "esp_gmf_video_element.h"
 #include "hosino_jpegdec.h"
@@ -39,6 +41,10 @@
 
 static const char *TAG = "hosino_media";
 static portMUX_TYPE s_snapshot_mux = portMUX_INITIALIZER_UNLOCKED;
+enum {
+    AUDIO_OUT_HZ = 48000, AUDIO_OUT_BITS = 16, AUDIO_OUT_CHANNELS = 2,
+    AUDIO_OUT_BYTES_PER_MS = (AUDIO_OUT_HZ / 1000) * AUDIO_OUT_CHANNELS * (AUDIO_OUT_BITS / 8),
+};
 
 static void log_media_memory(const char *stage)
 {
@@ -96,6 +102,12 @@ static esp_err_t ensure_media_registries(void)
         if (native != ESP_VC_ERR_OK) result = native == ESP_VC_ERR_NO_MEMORY ? ESP_ERR_NO_MEM : ESP_FAIL;
     }
     if (result == ESP_OK) {
+        stage = "local MJPEG";
+        esp_video_codec_desc_t desc = {.codec_type=ESP_VIDEO_CODEC_TYPE_MJPEG, .codec_cc=HOSINO_LOCAL_MJPEG_CC};
+        native = esp_video_dec_register(&desc, hosino_local_mjpeg_ops());
+        if (native != ESP_VC_ERR_OK) result = native == ESP_VC_ERR_NO_MEMORY ? ESP_ERR_NO_MEM : ESP_FAIL;
+    }
+    if (result == ESP_OK) {
         ESP_LOGI(TAG, "Media registries ready: extractors/audio/simple-audio/video");
     } else {
         /* Partial registration is retained. Do not retry or unregister shared
@@ -120,13 +132,15 @@ struct hosino_media_player {
     storage_service_lease_t lease;
     bsp_extra_audio_owner_t owner;
     bool audio_owned, board_open, sink_error, stopping;
+    bool flac_output_clock;
+    unsigned audio_sub_ms_bytes;
     uint32_t callbacks;
     uint32_t position_epoch;
     uint64_t seek_target_ms;
     int64_t seek_started_us, profile_started_us, audio_previous_end_us;
     uint16_t backend_width, backend_height;
     uint8_t *fallback_fb;
-    char path[HOSINO_MEDIA_PATH_MAX];
+    char path[1024]; /* Signed audio URLs can be longer than a local filename. */
     bool network_source;
     char network_base[HOSINO_MEDIA_PATH_MAX];
     char network_authorization[200];
@@ -191,13 +205,31 @@ static int audio_write(uint8_t *data, uint32_t bytes, void *ctx)
 {
     struct hosino_media_player *p = ctx;
     if (!bytes) return 0;
-    callback_enter(p);
-    if (output_disabled(p)) { callback_leave(p); return 0; }
+    portENTER_CRITICAL(&s_snapshot_mux);
+    ++p->callbacks;
+    const bool disabled = p->stopping || p->sink_error;
+    const bool count_output = p->flac_output_clock && !p->snapshot.seeking;
+    const uint32_t epoch = p->position_epoch;
+    portEXIT_CRITICAL(&s_snapshot_mux);
+    if (disabled) { callback_leave(p); return 0; }
     size_t written = 0;
     const int64_t started_us = esp_timer_get_time();
     esp_err_t err = bsp_extra_i2s_write(data, bytes, &written, 1000);
     const int64_t ended_us = esp_timer_get_time();
     if (err == ESP_OK && written != bytes) err = ESP_FAIL;
+    if (count_output && err == ESP_OK) {
+        // Some standalone FLAC streams report compressed-frame timestamps
+        // several times faster than their PCM. The sink has a fixed format.
+        portENTER_CRITICAL(&s_snapshot_mux);
+        if (p->position_epoch == epoch && !p->stopping) {
+            const uint64_t total = (uint64_t)written + p->audio_sub_ms_bytes;
+            const uint64_t elapsed = total / AUDIO_OUT_BYTES_PER_MS;
+            p->audio_sub_ms_bytes = (unsigned)(total % AUDIO_OUT_BYTES_PER_MS);
+            const uint64_t pos = p->snapshot.position_ms;
+            p->snapshot.position_ms = elapsed <= UINT64_MAX - pos ? pos + elapsed : UINT64_MAX;
+        }
+        portEXIT_CRITICAL(&s_snapshot_mux);
+    }
     if (p->cfg.enable_video) {
         const uint32_t gap_us = p->audio_previous_end_us ? (uint32_t)(started_us - p->audio_previous_end_us) : UINT32_MAX;
         hosino_media_profile_record_audio_write((uint32_t)(ended_us - started_us), gap_us,
@@ -210,8 +242,8 @@ static int audio_write(uint8_t *data, uint32_t bytes, void *ctx)
 }
 
 /* This backend deliberately claims GRAM semantics without owning the LCD.
- * One uncached stream is rendered synchronously by ESP Player; write_fb copies
- * through the application callback before the borrowed decoder frame expires.
+ * One uncached stream is rendered synchronously by ESP Player. The sink
+ * copies the pixels or exchanges the current decoded slot before returning.
  * Never add asynchronous composition / overlays without revisiting ownership. */
 static esp_video_render_err_t video_init(void *cfg, int size, esp_video_render_backend_handle_t *out)
 {
@@ -259,7 +291,7 @@ static esp_video_render_err_t video_write(esp_video_render_backend_handle_t h, e
         callback_leave(p); return ESP_VIDEO_RENDER_ERR_NOT_SUPPORTED;
     }
     hosino_media_video_frame_t frame = { .data = fb->data, .bytes = bytes,
-        .width = fb->info.width, .height = fb->info.height, .stride_bytes = (uint32_t)fb->info.width * 2 };
+        .width = fb->info.width, .height = fb->info.height, .stride_bytes = (uint32_t)fb->info.width * 2, .owner = p };
     const int64_t started_us = esp_timer_get_time();
     esp_err_t err = p->cfg.video_cb(&frame, p->cfg.video_ctx);
     hosino_media_profile_record_video_sink((uint32_t)(esp_timer_get_time() - started_us));
@@ -268,6 +300,14 @@ static esp_video_render_err_t video_write(esp_video_render_backend_handle_t h, e
     callback_leave(p);
     return err == ESP_OK ? ESP_VIDEO_RENDER_ERR_OK : ESP_VIDEO_RENDER_ERR_FAIL;
 }
+bool hosino_media_exchange_video_frame(hosino_media_player_handle_t p, const uint8_t *source, size_t expected_bytes,
+                                       uint8_t **buffer, size_t *capacity)
+{
+    if (!p || !p->player || !buffer || !capacity ||
+        ((uintptr_t)*buffer & 63U) || (!*buffer && *capacity)) return false;
+    return esp_player_exchange_video_frame(p->player, source, expected_bytes, buffer, capacity);
+}
+
 static esp_video_render_err_t video_deinit(esp_video_render_backend_handle_t h)
 {
     struct hosino_media_player *p = h;
@@ -310,7 +350,8 @@ static esp_player_err_t video_factory(void *ctx, uint32_t codec, const esp_playe
     }
     esp_gmf_video_dec_cfg_t decoder_cfg = {
         .codec_cc = p->cfg.video_decoder == HOSINO_MEDIA_DECODER_JPEGDEC ?
-                    HOSINO_JPEGDEC_CODEC_CC : ESP_VIDEO_DEC_SW_MJPEG_TAG,
+                    HOSINO_JPEGDEC_CODEC_CC : (p->network_source && !p->cfg.optimize_network_vod ?
+                                               ESP_VIDEO_DEC_SW_MJPEG_TAG : HOSINO_LOCAL_MJPEG_CC),
     };
     const int ret = esp_gmf_video_dec_init(&decoder_cfg, out);
     if (ret != ESP_GMF_ERR_OK) {
@@ -350,6 +391,7 @@ static esp_player_err_t player_event(esp_player_event_msg_t *event, void *ctx)
             completed_seek_target = p->seek_target_ms;
             completed_seek_start = p->seek_started_us;
             p->snapshot.position_ms = p->seek_target_ms;
+            p->audio_sub_ms_bytes = 0;
             p->snapshot.seeking = false;
             ++p->position_epoch;
             break;
@@ -393,23 +435,23 @@ static esp_err_t register_element(esp_gmf_pool_handle_t pool, esp_gmf_element_ha
 
 static esp_err_t configure_player_tasks(struct hosino_media_player *p)
 {
-    /* Keep the vendor's stack sizes, memory placement and core assignments.
-     * Both PCM production and hand-off must outrank JPEG work; raising only
-     * the final I2S writer (the mixer is already priority 20) cannot feed it.
-     * The shared demux also supplies audio, so give it a smaller boost.
-     * Blocking reads/writes still yield; this does not bypass AV sync waits.
-     */
+    /* The local player's GUI composes TE strips on core 0. Run its MJPEG
+     * decoder on the other core, and copy finished frames on the GUI core
+     * below GUI priority. Keep the extractor and both audio stages ahead. */
+    const bool separate = p->cfg.enable_video &&
+        (p->network_source ? p->cfg.optimize_network_vod : p->cfg.separate_local_jpeg_core);
     const esp_player_task_config_t tasks = {
         .extractor     = { .stack = 5120, .prio = p->audio_owned ? 7 : 5, .core = 0, .stack_in_ext = 1 },
         .audio_decoder = { .stack = 5120, .prio = 9,  .core = 1, .stack_in_ext = 1 },
         .audio_render  = { .stack = 5120, .prio = 10, .core = 0, .stack_in_ext = 1 },
-        .video_decoder = { .stack = 5120, .prio = 5,  .core = 0, .stack_in_ext = 1 },
-        .video_render  = { .stack = 5120, .prio = 5,  .core = 1, .stack_in_ext = 1 },
+        .video_decoder = { .stack = 5120, .prio = 5,  .core = separate ? 1 : 0, .stack_in_ext = 1 },
+        .video_render  = { .stack = 5120, .prio = 5,  .core = separate ? 0 : 1, .stack_in_ext = 1 },
     };
     const int native = esp_player_set_task_config(p->player, &tasks);
     if (native != ESP_PLAYER_ERR_OK) return player_error(native);
-    ESP_LOGI(TAG, "MEDIA_TASKS extractor=%u/core0 adec=9/core1 arender=10/core0 vdec=5/core0 vrender=5/core1 mixer=%d/core%d stack=5120/ext",
-             (unsigned)tasks.extractor.prio, CONFIG_ESP_AUDIO_RENDER_MIXER_THREAD_PRIORITY,
+    ESP_LOGI(TAG, "MEDIA_TASKS extractor=%u/core0 adec=9/core1 arender=10/core0 vdec=5/core%d vrender=5/core%d mixer=%d/core%d stack=5120/ext",
+             (unsigned)tasks.extractor.prio, (int)tasks.video_decoder.core, (int)tasks.video_render.core,
+             CONFIG_ESP_AUDIO_RENDER_MIXER_THREAD_PRIORITY,
              CONFIG_ESP_AUDIO_RENDER_MIXER_THREAD_CORE_ID);
     return ESP_OK;
 }
@@ -428,7 +470,7 @@ static esp_err_t create_audio(struct hosino_media_player *p, esp_audio_render_st
     native = esp_gmf_rate_cvt_init(&rate, &el);
     err = register_element(p->audio_pool, el, native); if (err != ESP_OK) return err;
     esp_audio_render_cfg_t cfg = { .max_stream_num = 1, .out_writer = audio_write, .out_ctx = p,
-        .out_sample_info = { .sample_rate = 48000, .bits_per_sample = 16, .channel = 2 }, .pool = p->audio_pool };
+        .out_sample_info = { .sample_rate = AUDIO_OUT_HZ, .bits_per_sample = AUDIO_OUT_BITS, .channel = AUDIO_OUT_CHANNELS }, .pool = p->audio_pool };
     native = esp_audio_render_create(&cfg, &p->audio);
     if (native != ESP_AUDIO_RENDER_ERR_OK) return native == ESP_AUDIO_RENDER_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
     native = esp_audio_render_stream_get(p->audio, ESP_AUDIO_RENDER_FIRST_STREAM, stream);
@@ -522,12 +564,17 @@ esp_err_t hosino_media_player_stop(hosino_media_player_handle_t p)
     return ESP_OK;
 }
 static esp_err_t media_open_source(hosino_media_player_handle_t p, const char *path,
-                                  const char *base, const char *token)
+                                  const char *base, const char *token, bool network_music)
 {
     esp_err_t err = hosino_media_player_stop(p);
     if (err != ESP_OK) return err;
+    const size_t path_length = strcspn(path, "?");
+    const bool standalone_flac = !p->cfg.enable_video && path_length >= 5 &&
+                                 !strncasecmp(path + path_length - 5, ".flac", 5);
     portENTER_CRITICAL(&s_snapshot_mux);
     p->snapshot = (hosino_media_player_snapshot_t){ .state = HOSINO_MEDIA_OPENING };
+    p->flac_output_clock = standalone_flac;
+    p->audio_sub_ms_bytes = 0;
     p->sink_error = false;
     portEXIT_CRITICAL(&s_snapshot_mux);
     if (p->cfg.enable_video) hosino_media_profile_reset(path);
@@ -538,7 +585,7 @@ static esp_err_t media_open_source(hosino_media_player_handle_t p, const char *p
     if (p->network_source) {
         strlcpy(p->network_base, base, sizeof(p->network_base));
         snprintf(p->network_authorization, sizeof(p->network_authorization), "Bearer %s", token);
-    } else {
+    } else if (!network_music) {
         err = storage_service_acquire(&p->lease);
         if (err != ESP_OK) return fail(p, err, 0);
     }
@@ -548,9 +595,10 @@ static esp_err_t media_open_source(hosino_media_player_handle_t p, const char *p
         p->audio_owned = true;
         /* Track possible partial board setup too; cleanup must close it. */
         p->board_open = true;
-        err = bsp_extra_codec_init();
+        const bool vod_output_only = p->network_source && p->cfg.optimize_network_vod;
+        err = vod_output_only ? bsp_extra_codec_init_speaker_only() : bsp_extra_codec_init();
         if (err != ESP_OK) goto failed;
-        err = bsp_extra_codec_set_fs(48000, 16, I2S_SLOT_MODE_STEREO);
+        err = bsp_extra_codec_set_fs(AUDIO_OUT_HZ, AUDIO_OUT_BITS, I2S_SLOT_MODE_STEREO);
         if (err != ESP_OK) goto failed;
         err = bsp_extra_codec_mute_set(false);
         if (err != ESP_OK) goto failed;
@@ -563,13 +611,26 @@ static esp_err_t media_open_source(hosino_media_player_handle_t p, const char *p
     esp_player_config_t cfg = ESP_PLAYER_CONFIG_DEFAULT();
     cfg.audio_render_hd = audio_stream; cfg.video_render_hd = p->video;
     cfg.hosino_managed_mjpeg_http = p->network_source;
+    cfg.hosino_network_vod = p->network_source && p->cfg.optimize_network_vod;
+    cfg.hosino_exchange_video_frames = p->cfg.enable_video && (p->network_source ?
+        p->cfg.optimize_network_vod && p->cfg.exchange_vod_video_frames : p->cfg.exchange_local_video_frames);
     cfg.hosino_http_base_url = p->network_source ? p->network_base : NULL;
     cfg.hosino_http_authorization = p->network_source ? p->network_authorization : NULL;
     int native = esp_player_init(&cfg, &p->player);
     if (native != ESP_PLAYER_ERR_OK) { err = player_error(native); goto failed; }
     err = configure_player_tasks(p);
     if (err != ESP_OK) goto failed;
-    if (p->cfg.enable_video && p->audio_owned) {
+    if (network_music && standalone_flac) {
+        /* A 1.6 Mbps FLAC needs about 82 KB of compressed frames for the
+         * 400 ms startup gate. The default 32 KiB audio demux pool fills
+         * before that gate can open. Keep jitter headroom in PSRAM. */
+        const esp_player_buffer_config_t buffers = {
+            .extractor_pool_size = 160U * 1024U,
+            .http_read_buf_size = 512U * 1024U,
+        };
+        native = esp_player_set_buffer_config(p->player, &buffers);
+        if (native != ESP_PLAYER_ERR_OK) { err = player_error(native); goto failed; }
+    } else if (p->cfg.enable_video && p->audio_owned) {
         /* Bounded PSRAM headroom for compressed local A/V packets. The demux
          * admission policy sheds independent JPEG frames when audio is dry;
          * leave room for the next audio packet instead of filling the old
@@ -589,7 +650,8 @@ static esp_err_t media_open_source(hosino_media_player_handle_t p, const char *p
         esp_player_custom_elements_t hooks = { .vdec_factory = video_factory, .user_ctx = p,
             .hosino_mjpeg_width=p->network_source?p->cfg.network_video_width:0,
             .hosino_mjpeg_height=p->network_source?p->cfg.network_video_height:0,
-            .hosino_mjpeg_fps=p->network_source?p->cfg.network_video_fps:0 };
+            .hosino_mjpeg_fps=p->network_source?p->cfg.network_video_fps:0,
+            .hosino_pcm_sample_rate=p->network_source?p->cfg.network_audio_sample_rate:0 };
         native = esp_player_set_custom_elements(p->player, &hooks);
         if (native != ESP_PLAYER_ERR_OK) { err = player_error(native); goto failed; }
     }
@@ -599,7 +661,9 @@ static esp_err_t media_open_source(hosino_media_player_handle_t p, const char *p
     native = esp_player_set_data_src(p->player, &src);
     if (native != ESP_PLAYER_ERR_OK) { err = player_error(native); goto failed; }
     portENTER_CRITICAL(&s_snapshot_mux); p->snapshot.audio_enabled = p->audio_owned; portEXIT_CRITICAL(&s_snapshot_mux);
-    ESP_LOGI(TAG, "Opened %s %s media; exclusive audio=%d", p->network_source ? "managed network" : "local",
+    const char *source_label = network_music ? (hosino_ncm_relay_mime(path) ? "music relay" : "music CDN") :
+                               p->network_source ? "managed network" : "local";
+    ESP_LOGI(TAG, "Opened %s %s media; exclusive audio=%d", source_label,
              p->cfg.enable_video ? "video" : "audio", p->audio_owned);
     return ESP_OK;
 failed:
@@ -613,15 +677,27 @@ esp_err_t hosino_media_player_open(hosino_media_player_handle_t p, const char *p
     if (!p || !path || strnlen(path, HOSINO_MEDIA_PATH_MAX) >= HOSINO_MEDIA_PATH_MAX ||
         strncmp(path, STORAGE_SERVICE_MOUNT_POINT "/", sizeof(STORAGE_SERVICE_MOUNT_POINT)) != 0 ||
         strstr(path, "/../") || strchr(path, '?') || strchr(path, '#')) return ESP_ERR_INVALID_ARG;
-    return media_open_source(p, path, NULL, NULL);
+    return media_open_source(p, path, NULL, NULL, false);
+}
+esp_err_t hosino_media_player_open_ncm(hosino_media_player_handle_t p, const char *url)
+{
+    if (!p || p->cfg.enable_video || !url || strnlen(url,sizeof(p->path))>=sizeof(p->path) ||
+        !hosino_ncm_audio_url(url)) return ESP_ERR_INVALID_ARG;
+    return media_open_source(p, url, NULL, NULL, true);
+}
+esp_err_t hosino_media_player_open_ncm_relay(hosino_media_player_handle_t p, const char *url)
+{
+    if (!p || p->cfg.enable_video || !hosino_ncm_relay_mime(url)) return ESP_ERR_INVALID_ARG;
+    return media_open_source(p, url, NULL, NULL, true);
 }
 esp_err_t hosino_media_player_open_network(hosino_media_player_handle_t p, const char *url,
                                          const char *base, const char *token)
 {
     if (!p || !p->cfg.enable_video || !hosino_network_url_allowed(url, base) ||
         !hosino_network_token_valid(token)||!hosino_mjpeg_profile_valid(p->cfg.network_video_width,
-            p->cfg.network_video_height,p->cfg.network_video_fps)) return ESP_ERR_INVALID_ARG;
-    return media_open_source(p, url, base, token);
+            p->cfg.network_video_height,p->cfg.network_video_fps) ||
+        !hosino_flv_pcm_rate(p->cfg.network_audio_sample_rate)) return ESP_ERR_INVALID_ARG;
+    return media_open_source(p, url, base, token, false);
 }
 static esp_err_t control_result(struct hosino_media_player *p, int native)
 { return native == ESP_PLAYER_ERR_OK ? ESP_OK : fail(p, player_error(native), native); }
@@ -702,7 +778,7 @@ esp_err_t hosino_media_player_poll(hosino_media_player_handle_t p)
     }
     if (!p->player) return ESP_OK;
     uint64_t position = 0, duration = 0;
-    bool got_position = esp_player_get_play_time(p->player, &position) == ESP_PLAYER_ERR_OK;
+    bool got_position = !p->flac_output_clock && esp_player_get_play_time(p->player, &position) == ESP_PLAYER_ERR_OK;
     bool got_duration = esp_player_get_duration(p->player, &duration) == ESP_PLAYER_ERR_OK;
     esp_player_state_t state;
     bool got_state = esp_player_get_state(p->player, &state) == ESP_PLAYER_ERR_OK;

@@ -52,6 +52,7 @@ struct Snapshot {
     bool wifi_enabled = false;
     bool wifi_connected = false;
     bool wifi_reconnect_paused = false;
+    uint8_t wifi_disconnect_reason = 0;
     int wifi_rssi = -127;
     PmuTelemetry pmu;
 };

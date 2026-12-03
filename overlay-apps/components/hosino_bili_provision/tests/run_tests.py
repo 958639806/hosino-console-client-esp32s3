@@ -3,6 +3,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import os
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[3]
@@ -23,7 +24,7 @@ def main():
         test=subprocess.run([str(folder/"test.exe")],cwd=folder,capture_output=True,text=True)
         print(test.stdout+test.stderr,end="")
         if test.returncode:return test.returncode
-        idf=Path("C:/Users/95863/.codex/builds/hosino-esp32-qspi/esp-idf-v5.5.5/components/esp_driver_usb_serial_jtag/src/usb_serial_jtag_vfs.c")
+        idf=Path(os.environ["IDF_PATH"])/"components/esp_driver_usb_serial_jtag/src/usb_serial_jtag_vfs.c"
         code=idf.read_text("utf-8")
         start=code.index("static ssize_t usb_serial_jtag_read(int fd, void* data, size_t size)")
         brace=code.index("{",start);depth=1;end=brace+1

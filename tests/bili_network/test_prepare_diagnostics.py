@@ -38,7 +38,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='bili_prepare_diag_') as d:
  d=Path(d);(d/'test.c').write_text(fixture,'utf-8')
  for name in ('cJSON.c','cJSON.h'):
-  shutil.copy2(Path('C:/Users/95863/.codex/builds/hosino-esp32-qspi/esp-idf-v5.5.5/components/json/cJSON')/name,d)
+  shutil.copy2((Path(__import__('os').environ['IDF_PATH'])/'components/json/cJSON')/name,d)
  tcc=ROOT/'tests/fatfs_dual_format/.tools/tcc-0.9.27/tcc/tcc.exe'
  compiled=subprocess.run([str(tcc),'-Wall','test.c','cJSON.c','-o','test.exe'],cwd=d,capture_output=True,text=True)
  assert compiled.returncode==0,compiled.stderr

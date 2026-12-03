@@ -1,0 +1,12 @@
+[Unit]
+Description=Hosino Bilibili bridge (user service)
+After=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=%h/hosino-console-client-esp32s3/server/bilibili-bridge
+ExecStart=%h/.local/share/hosino-media/bili-venv/bin/python backend/bridge.py --token-file %h/.local/share/hosino-media/device-token --state-dir %h/.local/share/hosino-media/bili --ffmpeg %h/.cache/hosino-ffmpeg-024/installed/bin/ffmpeg --ffprobe %h/.cache/hosino-ffmpeg-024/installed/bin/ffprobe --trusted-tls-proxy
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+[Install]
+WantedBy=default.target

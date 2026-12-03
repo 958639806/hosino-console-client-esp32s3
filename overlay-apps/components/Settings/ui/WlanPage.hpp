@@ -95,6 +95,7 @@ private:
     lv_obj_t *conn_btn;
     lv_obj_t *available_text;
     lv_obj_t *network_status = nullptr;
+    lv_obj_t *link_rate_label = nullptr;
     lv_obj_t *disconnect_button = nullptr;
     lv_obj_t *forget_button = nullptr;
     lv_obj_t *reconnect_button = nullptr;
@@ -132,6 +133,9 @@ private:
     wifi_config_t sta_config_snapshot = {};
     bool sta_config_snapshot_valid = false;
     uint32_t sta_config_snapshot_generation = 0;
+    std::atomic<uint32_t> link_revision{0};
+    uint32_t link_snapshot_revision = 0;
+    char link_snapshot[112]{};
 
     int wifi_index;
     char wifi_ssid[33] = {};
@@ -156,6 +160,7 @@ private:
                                       uint32_t *generation);
     bool post_worker_command(WorkerCommand command);
     void refreshStaSnapshot(uint32_t generation);
+    void measureLinkRate(uint32_t revision);
 
     static void wifi_state_cb(void *param);
     static void wifi_event_handler(void *arg, esp_event_base_t event_base,\

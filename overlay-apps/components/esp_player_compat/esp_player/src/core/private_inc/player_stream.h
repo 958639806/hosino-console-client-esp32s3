@@ -117,6 +117,7 @@ typedef struct {
     esp_player_track_info_t    track_info;      /*!< Cached video track metadata */
     uint32_t                   decoded_format;  /*!< Pixel format the decoder outputs, needed by the renderer */
     player_data_bus_t         *data_bus;        /*!< Player data bus with meta sidecar (decoder↔render) */
+    TickType_t                 last_decoder_yield; /*!< Updated only by the local video decoder task */
 } player_video_side_t;
 
 typedef enum {
@@ -158,6 +159,8 @@ typedef enum {
 
 typedef struct esp_player_stream {
     bool hosino_managed_mjpeg_http;
+    bool hosino_network_vod;
+    bool hosino_exchange_video_frames;
     const char *hosino_http_base_url;
     const char *hosino_http_authorization;
     /* Protect */

@@ -211,6 +211,10 @@ esp_err_t bsp_extra_i2s_write(void *audio_buffer, size_t len, size_t *bytes_writ
  */
 esp_err_t bsp_extra_codec_init(void);
 
+/** Prepare the speaker for the exclusive VOD session. Set format before writing.
+ *  A subsequent bsp_extra_codec_init() prepares the normal duplex bus. */
+esp_err_t bsp_extra_codec_init_speaker_only(void);
+
 /**
  * @brief Initialize the MP3/WAV player task using the board codec.
  */

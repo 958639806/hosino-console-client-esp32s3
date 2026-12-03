@@ -83,6 +83,15 @@ int main(void)
     hosino_buttons_poll(0); empty(); /* Init is inactive. */
 
     reset_at(0);
+    set_press(0, 1); advance(20);
+    assert(!hosino_buttons_is_pressed(HOSINO_BUTTON_BOOT));
+    advance(20);
+    assert(hosino_buttons_is_pressed(HOSINO_BUTTON_BOOT));
+    advance(900);
+    assert(hosino_buttons_is_pressed(HOSINO_BUTTON_BOOT));
+    assert(!hosino_buttons_is_pressed(HOSINO_BUTTON_USER));
+    set_press(0, 0); advance(40); empty();
+    assert(!hosino_buttons_is_pressed(HOSINO_BUTTON_BOOT));
     click(16, 100); expect(HOSINO_BUTTON_POWER, 100); empty();
     click(0, 60); expect(HOSINO_BUTTON_BOOT, 60); empty();
     click(18, 799); expect(HOSINO_BUTTON_USER, 799); empty();
@@ -100,6 +109,7 @@ int main(void)
     hosino_buttons_set_active(false);
     levels[0] = 0; levels[16] = 1; levels[18] = 0;
     hosino_buttons_set_active(true); hosino_buttons_poll(now); advance(80);
+    assert(!hosino_buttons_is_pressed(HOSINO_BUTTON_USER));
     levels[0] = 1; levels[16] = 0; levels[18] = 1;
     hosino_buttons_poll(now); advance(40); empty();
     click(0, 60); expect(HOSINO_BUTTON_BOOT, 60); empty();

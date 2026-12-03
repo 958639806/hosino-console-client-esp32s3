@@ -95,7 +95,7 @@ static inline esp_extractor_err_t hosino_flv_startup_fail(hosino_flv_startup_t *
 
 static inline esp_extractor_err_t hosino_flv_startup_probe(hosino_flv_startup_t *q,
         esp_extractor_handle_t ext,hosino_flv_now_fn now,hosino_flv_stop_fn stopped,void *ctx,
-        uint16_t profile_w,uint16_t profile_h,uint16_t profile_fps,
+        uint16_t profile_w,uint16_t profile_h,uint16_t profile_fps,uint32_t profile_pcm_rate,
         uint16_t *audio_count,uint16_t *video_count)
 {
     q->deadline_us=now(ctx)+HOSINO_FLV_STARTUP_US;
@@ -136,10 +136,11 @@ static inline esp_extractor_err_t hosino_flv_startup_probe(hosino_flv_startup_t 
         esp_extractor_get_stream_info(ext,ESP_EXTRACTOR_STREAM_TYPE_VIDEO,0,&video)!=ESP_EXTRACTOR_ERR_OK)
         return hosino_flv_startup_fail(q,ESP_EXTRACTOR_ERR_WRONG_HEADER,"track_info");
     uint16_t w=video.video_info.width,h=video.video_info.height,fps=video.video_info.fps;
-    if (audio.audio_info.format!=ESP_EXTRACTOR_AUDIO_FORMAT_PCM || audio.audio_info.sample_rate!=22050 ||
+    const uint32_t expected_rate=hosino_flv_pcm_rate(profile_pcm_rate);
+    if (!expected_rate || audio.audio_info.format!=ESP_EXTRACTOR_AUDIO_FORMAT_PCM ||
+        audio.audio_info.sample_rate!=expected_rate ||
         audio.audio_info.channel!=1 || audio.audio_info.bits_per_sample!=16 ||
         video.video_info.format!=ESP_EXTRACTOR_VIDEO_FORMAT_MJPEG ||
-        (fps && fps!=profile_fps) ||
         !hosino_mjpeg_apply_metadata(true,true,profile_w,profile_h,profile_fps,&w,&h,&fps))
         return hosino_flv_startup_fail(q,ESP_EXTRACTOR_ERR_NOT_SUPPORTED,"track_format");
     /* New FLV records inherit cfg.extract_mask in native flv_read_frame. Thus

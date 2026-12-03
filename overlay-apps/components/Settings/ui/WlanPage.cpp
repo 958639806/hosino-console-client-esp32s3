@@ -1,12 +1,22 @@
 #include "hosino_ui_fonts.h"
+#include "hosino_chat_fonts.h"
 #include "WlanPage.hpp"
+#include "WlanPhyRate.hpp"
 #include "../Settings.hpp"
 #include "SettingsUI.hpp"
 #include "system_status.hpp"
 
 #define ESP_UTILS_LOG_TAG "BS:WlanPage"
 #include "esp_lib_utils.h"
+#include "esp_timer.h"
 #include "nvs.h"
+#include "lwip/etharp.h"
+#include "lwip/inet_chksum.h"
+#include "lwip/ip4.h"
+#include "lwip/netif.h"
+#include "lwip/prot/icmp.h"
+#include "lwip/prot/ip.h"
+#include "lwip/tcpip.h"
 
 #include <stdlib.h>
 
@@ -17,6 +27,83 @@ LV_IMG_DECLARE(wifi_4);
 
 namespace esp_brookesia::apps
 {
+    namespace {
+    portMUX_TYPE capture_mux = portMUX_INITIALIZER_UNLOCKED;
+    uint8_t sample_sta[6]{}, sample_ap[6]{};
+    wlan_rate::SampleWindow samples{};
+    std::atomic_bool bulk_sample_full{false};
+
+    void receive_link_sample(void *buffer, wifi_promiscuous_pkt_type_t type)
+    {
+        if (type != WIFI_PKT_DATA || !buffer || bulk_sample_full.load(std::memory_order_relaxed)) return;
+        auto *packet = static_cast<const wifi_promiscuous_pkt_t *>(buffer);
+        const auto &rx = packet->rx_ctrl;
+        if (rx.rx_state) return;
+        portENTER_CRITICAL(&capture_mux);
+        if (wlan_rate::downlink_data(packet->payload, rx.sig_len, sample_sta, sample_ap)) {
+            const unsigned rate = wlan_rate::rx_mbps_x10(rx.sig_mode, rx.rate, rx.mcs, rx.cwb, rx.sgi);
+            // The driver's packet timestamp is less accurate during modem sleep.
+            samples.add(rate, rx.sig_len, static_cast<uint32_t>(esp_timer_get_time()));
+            if (samples.bulk.count == wlan_rate::FrameRates::Capacity)
+                bulk_sample_full.store(true, std::memory_order_relaxed);
+        }
+        portEXIT_CRITICAL(&capture_mux);
+    }
+
+    struct GatewayProbe {
+        uint8_t interface_index;
+        uint16_t sequence;
+        unsigned sent;
+    };
+
+    // Called in the TCP/IP thread. Replies are sampled by the existing radio
+    // callback, so there is no second socket receive queue or ping task.
+    void send_gateway_probe(void *context)
+    {
+        auto &probe = *static_cast<GatewayProbe *>(context);
+        auto *interface = netif_get_by_index(probe.interface_index);
+        if (!interface || !netif_is_up(interface) || !netif_is_link_up(interface)) return;
+        const auto *gateway = netif_ip4_gw(interface);
+        const auto *local = netif_ip4_addr(interface);
+        if (ip4_addr_isany(gateway) || ip4_addr_isany(local) || ip4_addr_ismulticast(gateway) ||
+            ip4_addr_isbroadcast(gateway, interface) ||
+            !ip4_addr_netcmp(gateway, local, netif_ip4_netmask(interface))) return;
+
+        // Capture a small reply too when this router filters ICMP.
+        if (probe.sequence == 1) etharp_request(interface, gateway);
+        auto *packet = pbuf_alloc(PBUF_IP, sizeof(icmp_echo_hdr) + 1120, PBUF_RAM);
+        if (!packet) return;
+        // lwIP allocates PBUF_RAM as a single contiguous payload.
+        std::memset(packet->payload, 0, packet->len);
+        auto *echo = static_cast<icmp_echo_hdr *>(packet->payload);
+        echo->type = ICMP_ECHO;
+        echo->id = lwip_htons(0x4853);
+        echo->seqno = lwip_htons(probe.sequence);
+        echo->chksum = inet_chksum_pbuf(packet);
+        if (ip4_output_if(packet, local, gateway, 1, 0, IP_PROTO_ICMP, interface) == ERR_OK)
+            ++probe.sent;
+        pbuf_free(packet);
+    }
+
+    struct LinkMode {
+        const char *protocol;
+        unsigned channel_mhz;
+        const char *description;
+    };
+
+    LinkMode describe_link_mode(wifi_phy_mode_t mode)
+    {
+        switch (mode) {
+        case WIFI_PHY_MODE_HT40: return {"11n", 40, "802.11n · 40 MHz · 理论上限 150 Mbps"};
+        case WIFI_PHY_MODE_HT20: return {"11n", 20, "802.11n · 20 MHz · 理论上限 72.2 Mbps"};
+        case WIFI_PHY_MODE_11G: return {"11g", 20, "802.11g · 20 MHz · 理论上限 54 Mbps"};
+        case WIFI_PHY_MODE_11B: return {"11b", 0, "802.11b · 理论上限 11 Mbps"};
+        case WIFI_PHY_MODE_LR: return {"LR", 0, "LR"};
+        default: return {"unknown", 0, "协商制式未知"};
+        }
+    }
+    } // namespace
+
     static void copy_bounded_ssid(char *destination, size_t destination_size,
                                   const uint8_t *source, size_t source_size)
     {
@@ -70,6 +157,7 @@ namespace esp_brookesia::apps
         // style has been constructed.
         page_active = false;
         const uint32_t generation = page_generation.fetch_add(1) + 1;
+        ++link_revision;
         if (!command_busy.load()) action_error.store(ESP_OK);
         portENTER_CRITICAL(&sta_snapshot_mux);
         sta_config_snapshot = {};
@@ -168,6 +256,7 @@ namespace esp_brookesia::apps
             spinner = nullptr;
             password_title = nullptr;
             network_status = disconnect_button = forget_button = reconnect_button = nullptr;
+            link_rate_label = nullptr;
             ta = nullptr;
             kb = nullptr;
             wifi_btns.clear();
@@ -226,6 +315,17 @@ namespace esp_brookesia::apps
 
         lv_obj_add_state(wlan_btn, LV_STATE_DISABLED);
         network_status = settings_ui::add_detail_row(list1, "连接状态", "正在读取…", style_list_btn);
+        link_rate_label = settings_ui::add_detail_row(list1, "接收链路速率 · 点此重测", "正在读取…", style_list_btn);
+        auto *rate_row = lv_obj_get_parent(link_rate_label);
+        lv_obj_set_style_text_font(lv_obj_get_child(rate_row, 0), &hosino_chat_font_16, 0);
+        lv_obj_set_style_text_font(link_rate_label, &hosino_chat_font_16, 0);
+        lv_obj_add_flag(rate_row, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_event_cb(rate_row, [](lv_event_t *event) {
+            auto *page = static_cast<WlanPage *>(lv_event_get_user_data(event));
+            ++page->link_revision;
+            page->refreshNetworkActions();
+            if (page->wifi_TaskHandle) xTaskNotifyGive(page->wifi_TaskHandle);
+        }, LV_EVENT_SHORT_CLICKED, this);
         disconnect_button = lv_list_add_button(list1, LV_SYMBOL_CLOSE, "断开连接");
         reconnect_button = lv_list_add_button(list1, LV_SYMBOL_REFRESH, "连接已保存网络");
         forget_button = lv_list_add_button(list1, LV_SYMBOL_TRASH, "忘记此网络");
@@ -344,10 +444,13 @@ namespace esp_brookesia::apps
         brookesia::system_status::get_snapshot(state);
         wifi_config_t config = {};
         bool config_valid = false;
+        char rate_text[sizeof(link_snapshot)]{};
         portENTER_CRITICAL(&sta_snapshot_mux);
         config_valid = sta_config_snapshot_valid &&
                        sta_config_snapshot_generation == page_generation.load();
         if (config_valid) config = sta_config_snapshot;
+        if (link_snapshot_revision == link_revision.load())
+            memcpy(rate_text, link_snapshot, sizeof(rate_text));
         portEXIT_CRITICAL(&sta_snapshot_mux);
         const bool saved = config_valid && config.sta.ssid[0] != 0;
         const bool paused = brookesia::system_status::is_wifi_reconnect_paused();
@@ -358,6 +461,11 @@ namespace esp_brookesia::apps
         else if (!state.wifi_enabled) lv_label_set_text(network_status, "Wi-Fi 已关闭");
         else if (state.wifi_connected) lv_label_set_text_fmt(network_status, "已连接 · %d dBm", state.wifi_rssi);
         else if (paused) lv_label_set_text(network_status, saved ? "已断开，保留密码" : "已忘记网络");
+        else if (saved && (state.wifi_disconnect_reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+                           state.wifi_disconnect_reason == WIFI_REASON_HANDSHAKE_TIMEOUT))
+            lv_label_set_text(network_status, "无线握手超时，稍后重试");
+        else if (saved && state.wifi_disconnect_reason == WIFI_REASON_AUTH_FAIL)
+            lv_label_set_text(network_status, "无线认证失败，请检查密码");
         else lv_label_set_text(network_status, saved ? "未连接，可重新连接" : "请选择网络");
         auto visibility = [](lv_obj_t *object, bool visible) {
             if (!object) return;
@@ -365,6 +473,13 @@ namespace esp_brookesia::apps
             else lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
         };
         visibility(disconnect_button, state.wifi_enabled && saved && !paused);
+        const bool show_rate = state.wifi_enabled && state.wifi_connected;
+        visibility(lv_obj_get_parent(link_rate_label), show_rate);
+        if (show_rate) {
+            const char *value = rate_text[0] ? rate_text : "正在采样…";
+            if (strcmp(lv_label_get_text(link_rate_label), value))
+                lv_label_set_text(link_rate_label, value);
+        }
         visibility(reconnect_button, state.wifi_enabled && saved && !state.wifi_connected);
         visibility(forget_button, saved);
         const bool scanning = Wifi_state.load() == WIFISCAN;
@@ -898,6 +1013,74 @@ namespace esp_brookesia::apps
         return true;
     }
 
+    void WlanPage::measureLinkRate(uint32_t revision)
+    {
+        wifi_phy_mode_t mode{};
+        const LinkMode link = esp_wifi_sta_get_negotiated_phymode(&mode) == ESP_OK ?
+                              describe_link_mode(mode) : LinkMode{"unknown", 0, "协商制式未知"};
+        wifi_ap_record_t ap{};
+        uint8_t sta[6]{};
+        bool monitoring = false;
+        wifi_promiscuous_filter_t saved_filter{}, data_filter{WIFI_PROMIS_FILTER_MASK_DATA};
+        wlan_rate::SampleWindow captured{};
+        unsigned capture_ms = 0;
+        GatewayProbe probe{};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK && esp_wifi_get_mac(WIFI_IF_STA, sta) == ESP_OK &&
+            esp_wifi_get_promiscuous(&monitoring) == ESP_OK && !monitoring &&
+            esp_wifi_get_promiscuous_filter(&saved_filter) == ESP_OK &&
+            esp_wifi_set_promiscuous_filter(&data_filter) == ESP_OK) {
+            portENTER_CRITICAL(&capture_mux);
+            memcpy(sample_ap, ap.bssid, sizeof(sample_ap));
+            memcpy(sample_sta, sta, sizeof(sample_sta));
+            samples = {};
+            bulk_sample_full.store(false, std::memory_order_relaxed);
+            portEXIT_CRITICAL(&capture_mux);
+            if (esp_wifi_set_promiscuous_rx_cb(receive_link_sample) == ESP_OK) {
+                if (esp_wifi_set_promiscuous(true) == ESP_OK) {
+                    auto *sta_if = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+                    const int index = sta_if ? esp_netif_get_netif_impl_index(sta_if) : -1;
+                    if (index > 0 && index <= UINT8_MAX) probe.interface_index = static_cast<uint8_t>(index);
+                    const TickType_t start = xTaskGetTickCount();
+                    const TickType_t probe_interval = pdMS_TO_TICKS(80);
+                    TickType_t last_probe = start - probe_interval;
+                    while (page_active && wifi_enabled && revision == link_revision.load() &&
+                           pending_command.load() == WorkerCommand::NONE && !bulk_sample_full.load(std::memory_order_relaxed) &&
+                           xTaskGetTickCount() - start < pdMS_TO_TICKS(800)) {
+                        const TickType_t now = xTaskGetTickCount();
+                        if (probe.interface_index && probe.sequence < 6 && now - last_probe >= probe_interval) {
+                            ++probe.sequence;
+                            tcpip_callback_wait(send_gateway_probe, &probe);
+                            last_probe = xTaskGetTickCount();
+                        }
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                    }
+                    esp_wifi_set_promiscuous(false);
+                    capture_ms = pdTICKS_TO_MS(xTaskGetTickCount() - start);
+                    portENTER_CRITICAL(&capture_mux);
+                    captured = samples;
+                    portEXIT_CRITICAL(&capture_mux);
+                }
+                esp_wifi_set_promiscuous_rx_cb(nullptr);
+            }
+            esp_wifi_set_promiscuous_filter(&saved_filter);
+        }
+        if (!page_active || revision != link_revision.load()) return;
+        char result[sizeof(link_snapshot)]{};
+        auto &group = captured.bulk.count ? captured.bulk : captured.small;
+        const unsigned rate = group.median();
+        if (rate)
+            snprintf(result, sizeof(result), "%u.%u Mbps · %u %s\n%s", rate / 10, rate % 10,
+                     group.count, captured.bulk.count ? "个大帧" : "个小帧", link.description);
+        else
+            snprintf(result, sizeof(result), "未采到数据帧\n%s", link.description);
+        portENTER_CRITICAL(&sta_snapshot_mux);
+        link_snapshot_revision = revision;
+        memcpy(link_snapshot, result, sizeof(result));
+        portEXIT_CRITICAL(&sta_snapshot_mux);
+        ESP_UTILS_LOGI("LINK_RATE rx_tenths_mbps=%u bulk_frames=%u small_frames=%u phy=%s channel_mhz=%u capture_ms=%u gateway_pings=%u",
+                       rate, captured.bulk.count, captured.small.count, link.protocol, link.channel_mhz, capture_ms, probe.sent);
+    }
+
     void WlanPage::refreshStaSnapshot(uint32_t generation)
     {
         wifi_config_t config = {};
@@ -920,6 +1103,7 @@ namespace esp_brookesia::apps
             // esp_wifi_connect();
             ESP_UTILS_LOGI("WIFI_EVENT_STA_START");
         } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            ++self->link_revision;
             if (self->Wifi_state == WIFICLOSE || !self->wifi_enabled) {
                 self->connection_num = 0;
                 return;
@@ -945,6 +1129,7 @@ namespace esp_brookesia::apps
 
 
         } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+            ++self->link_revision;
             // ESP_UTILS_LOGI("IP_EVENT_STA_GOT_IP");
             ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
             ESP_UTILS_LOGI("got ip:" IPSTR, IP2STR(&event->ip_info.ip));
@@ -1009,6 +1194,7 @@ namespace esp_brookesia::apps
         WlanPage *self = static_cast<WlanPage*>(arg);
         if (!self) return;
         uint32_t last_snapshot_generation = 0;
+        uint32_t measured_revision = 0;
 
         while (self->wifi_task_running)
         {
@@ -1158,6 +1344,15 @@ namespace esp_brookesia::apps
                 self->Wifi_state = self->wifi_enabled.load() ? DISCONNECT : WIFICLOSE;
             }
 
+            const uint32_t revision = self->link_revision.load();
+            if (self->page_active && self->wifi_enabled && measured_revision != revision &&
+                self->pending_command.load() == WorkerCommand::NONE) {
+                brookesia::system_status::Snapshot status{};
+                if (brookesia::system_status::get_snapshot(status) && status.wifi_connected) {
+                    self->measureLinkRate(revision);
+                    measured_revision = revision;
+                }
+            }
             // Sleep indefinitely when the page is closed. run() and command
             // producers notify this persistent worker when more work arrives.
             const TickType_t wait_ticks = self->page_active

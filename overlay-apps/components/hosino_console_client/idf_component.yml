@@ -1,0 +1,2 @@
+dependencies:
+  esphome/wireguard: "==0.4.8"

@@ -14,10 +14,10 @@ class HostConfigTests(unittest.TestCase):
     def test_config_and_command(self):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/"config.json"
-            value={"base_url":"https://101.42.20.91/bili///","device_token":"T"*43}
+            value={"base_url":"https://192.0.2.10/bili///","device_token":"T"*43}
             path.write_text(json.dumps(value),"utf-8");os.chmod(path,0o600)
             config=tool.load_config(path)
-            self.assertEqual(config["base_url"],"https://101.42.20.91/bili")
+            self.assertEqual(config["base_url"],"https://192.0.2.10/bili")
             payload=tool.command(config,"0123456789abcdef")
             self.assertLess(len(payload),768)
             self.assertEqual(json.loads(payload[len(b"BILI_CONFIG "):]),{**config,"request_id":"0123456789abcdef"})

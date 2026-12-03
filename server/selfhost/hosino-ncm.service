@@ -1,0 +1,15 @@
+[Unit]
+Description=Hosino NetEase Cloud Music bridge (user service)
+After=network-online.target
+[Service]
+Type=simple
+WorkingDirectory=%h/hosino-console-client-esp32s3/server/cloud-music
+Environment=NCM_PUBLIC_BASE=https://media.example.com/ncm
+Environment=NCM_DEVICE_TOKEN_FILE=%h/.local/share/hosino-media/device-token
+Environment=NCM_CLI_ENTRY=%h/.local/share/hosino-media/ncm-cli/node_modules/@music163/ncm-cli/dist/index.js
+ExecStart=/usr/bin/env node device.cjs
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+[Install]
+WantedBy=default.target

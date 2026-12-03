@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 /* Start once after NVS initialization. Reads only the physical USB-JTAG VFS;
- * never changes UART, GPIO, networking, BLE, or another NVS namespace. */
+ * handles Bili and console WireGuard provisioning in their own NVS namespaces. */
 esp_err_t hosino_bili_provision_start(void);
 #ifdef __cplusplus
 }

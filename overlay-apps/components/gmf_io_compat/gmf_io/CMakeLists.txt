@@ -8,7 +8,7 @@ foreach(item IN LISTS build_components)
     endif()
 endforeach()
 
-list(APPEND io_srcs "esp_gmf_io_file.c" "esp_gmf_io_embed_flash.c" "esp_gmf_io_i2s_pdm.c" "esp_gmf_io_http.c" "http_lib/gzip/gzip_miniz.c")
+list(APPEND io_srcs "hosino_music_origin.c" "esp_gmf_io_file.c" "esp_gmf_io_embed_flash.c" "esp_gmf_io_i2s_pdm.c" "esp_gmf_io_http.c" "http_lib/gzip/gzip_miniz.c")
 if(index EQUAL -1)
     set(io_inc "")
 else()

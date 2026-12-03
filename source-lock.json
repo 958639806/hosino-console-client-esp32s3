@@ -15,5 +15,5 @@
     "flash_offset": "0x0",
     "note": "Official published recovery image; not a backup of the user's physical board or its settings"
   },
-  "purpose": "Chinese Brookesia multi-application desktop firmware; preview qspi-apps-23 network receive-window revision"
+  "purpose": "v0.24.0: release build of the 20-app desktop for ESP32-S3-Touch-AMOLED-2.16"
 }

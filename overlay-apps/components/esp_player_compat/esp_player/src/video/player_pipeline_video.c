@@ -234,6 +234,11 @@ esp_player_err_t player_pl_run_create_video_decoder(esp_player_stream_t *stream)
                 ret = ESP_PLAYER_ERR_NO_MEM;
                 break;
             }
+            if (stream->hosino_exchange_video_frames && player_data_bus_enable_exchange(stream->video_side->data_bus) != ESP_GMF_ERR_OK) {
+                player_raise_error_source(stream, ESP_PLAYER_ERROR_SOURCE_VIDEO_DECODER, "video exchange slots");
+                ret = ESP_PLAYER_ERR_NO_MEM;
+                break;
+            }
             decoder_outport = NEW_ESP_GMF_PORT_OUT_BLOCK(player_data_bus_acquire_write, player_data_bus_release_write, NULL,
                                                          (void *)stream->video_side->data_bus, 0, ESP_GMF_MAX_DELAY);
             if (decoder_outport == NULL) {

@@ -77,10 +77,12 @@ typedef struct {
     uint8_t                 raw_bits_per_sample;    /*!< RAW PCM bits per sample */
     uint64_t                seek_pos_ms;            /*!< Start position not yet applied to a demuxer, cleared once it lands */
     hosino_avi_retry_clock_t avi_retry_clock;        /*!< Pinned AVI parser video-preview retry compensation */
+    hosino_avi_retry_clock_t avi_pcm_retry_clock;    /*!< Independent PCM sample-preview retry compensation */
     bool                    avi_retry_checked;
     bool                    avi_retry_read_started;
     int8_t                  avi_retry_selected_idx;
     int64_t                 avi_retry_log_us;
+    int64_t                 avi_pcm_retry_log_us;
     hosino_flv_startup_t    *flv_startup;            /*!< PSRAM queue; owns only not-yet-replayed native references */
 } esp_player_extractor_t;
 
@@ -124,7 +126,7 @@ static esp_extractor_err_t player_extractor_flv_prepare(esp_player_extractor_t *
              extractor->audio_stream_num,extractor->video_stream_num,extractor->extract_mask);
     const esp_extractor_err_t ret=hosino_flv_startup_probe(extractor->flv_startup,extractor->extractor_handle,
         player_extractor_flv_now,player_extractor_flv_stopped,stream,
-        custom->hosino_mjpeg_width,custom->hosino_mjpeg_height,custom->hosino_mjpeg_fps,
+        custom->hosino_mjpeg_width,custom->hosino_mjpeg_height,custom->hosino_mjpeg_fps,custom->hosino_pcm_sample_rate,
         &extractor->audio_stream_num,&extractor->video_stream_num);
     if (ret!=ESP_EXTRACTOR_ERR_OK) {
         ESP_LOGE(TAG,"Managed FLV startup failed reason=%s ret=%d audio=%u video=%u packets=%u bytes=%" PRIu32 " input_bytes=%" PRIu32,
@@ -133,8 +135,9 @@ static esp_extractor_err_t player_extractor_flv_prepare(esp_player_extractor_t *
         player_extractor_flv_startup_clear(extractor);
         return ret;
     }
-    ESP_LOGI(TAG,"Managed FLV ready audio=%u video=%u PCM=22050/16/1 packets=%u bytes=%" PRIu32 " input_bytes=%" PRIu32 " elapsed_ms=%" PRIi64,
-        extractor->audio_stream_num,extractor->video_stream_num,extractor->flv_startup->count,
+    ESP_LOGI(TAG,"Managed FLV ready audio=%u video=%u fps=%u PCM=%" PRIu32 "/16/1 packets=%u bytes=%" PRIu32 " input_bytes=%" PRIu32 " elapsed_ms=%" PRIi64,
+        extractor->audio_stream_num,extractor->video_stream_num,custom->hosino_mjpeg_fps,
+        hosino_flv_pcm_rate(custom->hosino_pcm_sample_rate),extractor->flv_startup->count,
         extractor->flv_startup->bytes,extractor->flv_startup->input_bytes,(esp_timer_get_time()-started)/1000);
     return ESP_EXTRACTOR_ERR_OK;
 }
@@ -142,9 +145,11 @@ static esp_extractor_err_t player_extractor_flv_prepare(esp_player_extractor_t *
 static void player_extractor_avi_retry_invalidate(esp_player_extractor_t *extractor)
 {
     hosino_avi_retry_clear(&extractor->avi_retry_clock);
+    hosino_avi_retry_clear(&extractor->avi_pcm_retry_clock);
     extractor->avi_retry_checked = false;
     extractor->avi_retry_selected_idx = -1;
     extractor->avi_retry_log_us = 0;
+    extractor->avi_pcm_retry_log_us = 0;
 }
 
 static void player_extractor_avi_retry_prepare(esp_player_extractor_t *extractor,
@@ -154,7 +159,7 @@ static void player_extractor_avi_retry_prepare(esp_player_extractor_t *extractor
      * Once a single-video A/V source is validated, preserve its compensation
      * through temporary audio/video disables and continue counting any video
      * retries. Only open/close or an accepted seek starts a new native epoch. */
-    if (extractor->avi_retry_clock.enabled) return;
+    if (extractor->avi_retry_clock.enabled || extractor->avi_pcm_retry_clock.enabled) return;
     if (extractor->avi_retry_checked &&
         extractor->avi_retry_selected_idx == extractor->video_selected_idx) return;
     esp_extractor_config_t *cfg = (esp_extractor_config_t *)OBJ_GET_CFG(self);
@@ -185,6 +190,10 @@ static void player_extractor_avi_retry_prepare(esp_player_extractor_t *extractor
     setvbuf(file, NULL, _IONBF, 0);
     hosino_avi_video_rate_t timebase = {0};
     const bool found = hosino_avi_read_video_rate(file, (uint16_t)extractor->video_selected_idx, &timebase);
+    hosino_avi_video_rate_t pcm_timebase = {0};
+    uint16_t pcm_sample_bytes = 0;
+    const bool pcm_found = found && extractor->audio_stream_num == 1 &&
+        hosino_avi_read_stream_rate(file, (uint16_t)extractor->audio_selected_idx, &pcm_timebase, &pcm_sample_bytes);
     fclose(file);
     esp_extractor_stream_info_t info = {0};
     if (!found || esp_extractor_get_stream_info(extractor->extractor_handle,
@@ -194,39 +203,53 @@ static void player_extractor_avi_retry_prepare(esp_player_extractor_t *extractor
     extractor->avi_retry_clock.enabled = true;
     ESP_LOGI(TAG, "AVI_CLOCK enabled=1 scale=%" PRIu32 " rate=%" PRIu32 " stream=%u",
              timebase.scale, timebase.rate, timebase.stream_id);
+    if (pcm_found && esp_extractor_get_stream_info(extractor->extractor_handle,
+            ESP_EXTRACTOR_STREAM_TYPE_AUDIO, (uint16_t)extractor->audio_selected_idx, &info) == ESP_EXTRACTOR_ERR_OK &&
+        info.stream_id == pcm_timebase.stream_id && info.audio_info.format == ESP_EXTRACTOR_AUDIO_FORMAT_PCM &&
+        info.audio_info.sample_rate == pcm_timebase.rate / pcm_timebase.scale &&
+        info.audio_info.bits_per_sample == 16 && pcm_sample_bytes == 2U * info.audio_info.channel) {
+        extractor->avi_pcm_retry_clock = (hosino_avi_retry_clock_t){
+            .timebase = pcm_timebase, .sample_bytes = pcm_sample_bytes, .enabled = true,
+        };
+        ESP_LOGI(TAG, "AVI_PCM_CLOCK enabled=1 scale=%" PRIu32 " rate=%" PRIu32 " stream=%u sample_bytes=%u",
+                 pcm_timebase.scale, pcm_timebase.rate, pcm_timebase.stream_id, pcm_sample_bytes);
+    }
 }
 
 static void player_extractor_avi_retry_note(esp_player_extractor_t *extractor,
                                            const esp_extractor_frame_info_t *frame,
                                            esp_extractor_err_t result)
 {
-    hosino_avi_retry_clock_t *clock = &extractor->avi_retry_clock;
-    if (!clock->enabled || frame->stream_type != ESP_EXTRACTOR_STREAM_TYPE_VIDEO) return;
+    const bool pcm = frame->stream_type == ESP_EXTRACTOR_STREAM_TYPE_AUDIO;
+    if (!pcm && frame->stream_type != ESP_EXTRACTOR_STREAM_TYPE_VIDEO) return;
+    hosino_avi_retry_clock_t *clock = pcm ? &extractor->avi_pcm_retry_clock : &extractor->avi_retry_clock;
     if (result == ESP_EXTRACTOR_ERR_WAITING_OUTPUT &&
         !hosino_avi_retry_wait(clock, frame->stream_idx, frame->frame_pos,
                               frame->frame_size, frame->pts, frame->frame_buffer != NULL)) {
-        ESP_LOGW(TAG, "AVI_CLOCK enabled=0 reason=retry_metadata");
+        ESP_LOGW(TAG, "%s enabled=0 reason=retry_metadata", pcm ? "AVI_PCM_CLOCK" : "AVI_CLOCK");
     }
 }
 
 static void player_extractor_avi_retry_correct(esp_player_extractor_t *extractor,
                                               esp_extractor_frame_info_t *frame)
 {
-    hosino_avi_retry_clock_t *clock = &extractor->avi_retry_clock;
-    if (!clock->enabled || frame->stream_type != ESP_EXTRACTOR_STREAM_TYPE_VIDEO ||
-        frame->stream_idx != clock->timebase.stream_id || !frame->frame_size) return;
+    const bool pcm = frame->stream_type == ESP_EXTRACTOR_STREAM_TYPE_AUDIO;
+    if (!pcm && frame->stream_type != ESP_EXTRACTOR_STREAM_TYPE_VIDEO) return;
+    hosino_avi_retry_clock_t *clock = pcm ? &extractor->avi_pcm_retry_clock : &extractor->avi_retry_clock;
+    if (!clock->enabled || frame->stream_idx != clock->timebase.stream_id || !frame->frame_size) return;
     if (!hosino_avi_retry_correct(clock, frame->stream_idx, frame->frame_pos,
                                  frame->frame_size, &frame->pts)) {
-        ESP_LOGW(TAG, "AVI_CLOCK enabled=0 reason=timestamp_metadata");
+        ESP_LOGW(TAG, "%s enabled=0 reason=timestamp_metadata", pcm ? "AVI_PCM_CLOCK" : "AVI_CLOCK");
         return;
     }
     const int64_t now_us = esp_timer_get_time();
-    if (!extractor->avi_retry_log_us || now_us < extractor->avi_retry_log_us ||
-        now_us - extractor->avi_retry_log_us >= 2000000) {
-        extractor->avi_retry_log_us = now_us;
-        ESP_LOGI(TAG, "AVI_CLOCK waits=%" PRIu32 " raw_pts_ms=%" PRIu32
+    int64_t *last_log = pcm ? &extractor->avi_pcm_retry_log_us : &extractor->avi_retry_log_us;
+    if (!*last_log || now_us < *last_log || now_us - *last_log >= 2000000) {
+        *last_log = now_us;
+        ESP_LOGI(TAG, "%s %s=%" PRIu32 " raw_pts_ms=%" PRIu32
                      " corrected_pts_ms=%" PRIu32 " bias_ms=%" PRIu64
                      " scale=%" PRIu32 " rate=%" PRIu32,
+                 pcm ? "AVI_PCM_CLOCK" : "AVI_CLOCK", pcm ? "skipped_samples" : "waits",
                  clock->wait_count, clock->last_raw_pts, clock->last_corrected_pts,
                  hosino_avi_retry_bias(clock, clock->wait_count),
                  clock->timebase.scale, clock->timebase.rate);
@@ -852,9 +875,11 @@ esp_gmf_err_t player_extractor_seek(esp_gmf_element_handle_t handle, uint64_t ti
         return ESP_GMF_ERR_FAIL;
     }
     hosino_avi_retry_seek_reset(&extractor->avi_retry_clock);
+    hosino_avi_retry_seek_reset(&extractor->avi_pcm_retry_clock);
     extractor->avi_retry_read_started = false;
     extractor->avi_retry_checked = false;
     extractor->avi_retry_log_us = 0;
+    extractor->avi_pcm_retry_log_us = 0;
     return ESP_GMF_ERR_OK;
 }
 

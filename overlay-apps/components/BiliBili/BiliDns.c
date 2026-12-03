@@ -194,9 +194,19 @@ static bool configured_host(const char *base,char host[254]) {
 esp_err_t bili_dns_prepare(const char *base,int64_t deadline,bool (*active)(void *),void *context) {
     char host[254];
     if(!active || !configured_host(base,host)) return ESP_ERR_INVALID_ARG;
-    portENTER_CRITICAL(&s_lock);
-    if(s_owner || s_inflight) { portEXIT_CRITICAL(&s_lock);ESP_LOGW(TAG,"DNS_PREPARE busy=inflight");return ESP_ERR_INVALID_STATE; }
-    s_owner=true;portEXIT_CRITICAL(&s_lock);
+    // A cancelled cover request can return while lwIP still owns its callback.
+    // Let it retire before resolving the foreground request, within the same
+    // deadline. Keep at most one native lookup and one resolver-policy owner.
+    for(;;) {
+        if(!active(context)) return ESP_ERR_INVALID_STATE;
+        if(esp_timer_get_time()>=deadline) return ESP_ERR_TIMEOUT;
+        portENTER_CRITICAL(&s_lock);
+        const bool available=!s_owner&&!s_inflight;
+        if(available) s_owner=true;
+        portEXIT_CRITICAL(&s_lock);
+        if(available) break;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
     DnsLease lease={0};
     esp_err_t result=one_lookup(host,false,&lease,deadline,active,context);
     if(result==ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME && active(context) && esp_timer_get_time()<deadline)

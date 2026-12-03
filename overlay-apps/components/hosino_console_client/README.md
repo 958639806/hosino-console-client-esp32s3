@@ -2,7 +2,7 @@
 
 这是 ESP-IDF 5.5.5 的 HTTP 客户端组件，供 Brookesia `HosinoConsole` 的对话、管理双页使用。它不创建自己的显示、音频、I2C、Wi-Fi 或 LVGL 任务。
 
-接口依据为用户提供的 `C:/Users/95863/Desktop/ESP32-API-SUMMARY-20261111.md`，以及 `evidence/console-grok-contract-20261112.json` 中开发者 Bot 对线上源码的转述。旧本地控制台源码没有作为实现依据。Bot 的补充契约未经本组件独立读取服务器源码或已登录请求验证，示例中的数值不是实测数据。
+接口依据为用户提供的 项目的设备接口说明，以及 `evidence/console-grok-contract-20261112.json` 中开发者 Bot 对线上源码的转述。旧本地控制台源码没有作为实现依据。Bot 的补充契约未经本组件独立读取服务器源码或已登录请求验证，示例中的数值不是实测数据。
 
 ## 范围
 
@@ -30,7 +30,7 @@ UI显式命令携带非零`request_id`；`completed_request_id/error`只由同�
 
 ## HTTP、鉴权与边界
 
-固定主机为 `https://hosino.ume.wiki`。启用 CA 证书 bundle 和主机名校验，不跳过证书验证，不携带 Origin/Referer，不使用 Authorization。所有 POST 带 `X-HS:1`。客户端不自动跟随重定向，因此 Cookie 不会因跳转被转发到另一地址。登录 Cookie 只接受 `hs_sid=` 后准确 64 个十六进制字符，默认不存 NVS，明确勾选“记住登录”后才保存；取消勾选、显式退出及服务器返回未登录会异步清除保存。系统时间应先完成现有网络授时以供 TLS 校验。
+固定主机为 `https://console.example.com`。启用 CA 证书 bundle 和主机名校验，不跳过证书验证，不携带 Origin/Referer，不使用 Authorization。所有 POST 带 `X-HS:1`。客户端不自动跟随重定向，因此 Cookie 不会因跳转被转发到另一地址。登录 Cookie 只接受 `hs_sid=` 后准确 64 个十六进制字符，默认不存 NVS，明确勾选“记住登录”后才保存；取消勾选、显式退出及服务器返回未登录会异步清除保存。系统时间应先完成现有网络授时以供 TLS 校验。
 
 使用 IDF 的 async HTTPS perform。该 API 的 body 回调返回值本身不能中断读取，所以取消、超过大小和达到截止时间时，回调只对公开 socket 执行一次 `shutdown(SHUT_RDWR)`；HTTP parser/handle 仍由 worker 在 perform 返回后统一 close/cleanup。没有从 GUI 释放句柄，也没有调用会重连的 cancel_request。
 
@@ -76,6 +76,19 @@ worker重试，成功之前不释放所有权、不启动另一段录音。音�
 这些宿主测试不执行 FreeRTOS worker、TLS、HTTP 或 GUI。队列 generation、POST 在途状态、资源回收和 copySnapshot 锁由源码审查核对，**没有声称并发运行测试已经通过**。正式整机编译由唯一构建代理执行；板端登录、真实 HTTP 时序、连续切页/退出、弱网和内存高水位仍待实机验收。网络操作可能因同步 DNS、TLS 步骤或弱网超时延后清理，不能把 1 秒 socket 超时解释成“1 秒内必定 shutdown”。请求设有总期限，但该期限不是对底层同步调用的硬实时保证。
 
 匿名公网 `/api/me` 的 PC TLS 检查仅证明域名的未登录接口可达，不证明 ESP32 的已登录功能、发送、管理或完整设备性能已通过。开发期间没有调用线上登录、发送、创建或其他写接口。
+
+## UDP 连接
+
+星野控制台支持经 WireGuard 的 HTTPS。通过本机 USB 导入本设备专用的 WireGuard
+配置后，控制台的 HTTPS 请求绑定到该隧道，继续校验 `console.example.com` 的证书和主机名。
+其他应用及系统默认路由继续使用原来的网络。控制台在尚未配置时使用原来的 HTTPS
+连接。已配置时，隧道建立失败会显示连接错误。替换正在使用的配置后重启设备。
+
+使用 `scripts/Provision-Console-Wg.py --port <COM 端口> --config-file <仓库外的私有 JSON>`
+导入。配置字段为 `private_key`（设备私钥）、`public_key`（服务器公钥）、`endpoint`
+（服务器 IPv4）、`port`（UDP 端口）、`address`（设备隧道 IPv4）和 `target`
+（星野 HTTPS 的隧道 IPv4）。设备数据区的 NVS 未开启加密，宜为每台板分配独立对端。
+连接需要 Wi‑Fi 和有效的系统时间。
 
 ## 记住登录
 

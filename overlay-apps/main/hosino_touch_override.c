@@ -32,6 +32,13 @@ _Static_assert(CONFIG_ESP_LCD_TOUCH_MAX_POINTS >= HOSINO_TOUCH_CONTACTS,
                "Two-contact reports require at least two ESP LCD touch slots");
 
 static const char *TAG = "touch_guard";
+/* Both the adapter read and the player's LVGL event run on the GUI thread. */
+static uint8_t reported_contacts;
+
+uint8_t hosino_touch_contact_count(void)
+{
+    return reported_contacts;
+}
 static portMUX_TYPE s_guard_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* HOST_TOUCH_TELEMETRY_BEGIN
@@ -430,6 +437,7 @@ static esp_err_t touch_read(esp_lcd_touch_handle_t tp,
     diag.primary_valid = guard->primary.primary_valid;
     diag.primary_id = guard->primary.primary_id;
     diag.reported_pressed = result == ESP_OK && *count > 0;
+    reported_contacts = result == ESP_OK ? *count : 0;
     record_read(guard, elapsed_us(start, esp_timer_get_time()), result, hardware_points, &diag);
     return result;
 }

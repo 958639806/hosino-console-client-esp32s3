@@ -15,6 +15,7 @@ static const char *TAG = "hosino_audio_2_16";
 typedef enum {
     BSP_AUDIO_MODE_NONE,
     BSP_AUDIO_MODE_STD_STD,
+    BSP_AUDIO_MODE_SPEAKER,
 } hosino_audio_mode_t;
 
 static hosino_audio_mode_t audio_mode = BSP_AUDIO_MODE_NONE;
@@ -175,16 +176,20 @@ static esp_err_t hosino_audio_init_channels(const i2s_std_config_t *tx_config,
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
 
-    ESP_GOTO_ON_ERROR(i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan),
+    ESP_GOTO_ON_ERROR(i2s_new_channel(&chan_cfg, &i2s_tx_chan, rx_std_config ? &i2s_rx_chan : NULL),
                       err, TAG, "I2S channel creation failed");
     ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_tx_chan, tx_config),
                       err, TAG, "I2S TX STD initialization failed");
 
-    ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_rx_chan, rx_std_config),
-                      err, TAG, "I2S RX STD initialization failed");
+    if (rx_std_config) {
+        ESP_GOTO_ON_ERROR(i2s_channel_init_std_mode(i2s_rx_chan, rx_std_config),
+                          err, TAG, "I2S RX STD initialization failed");
+    }
 
     ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_tx_chan), err, TAG, "I2S TX enabling failed");
-    ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_rx_chan), err, TAG, "I2S RX enabling failed");
+    if (rx_std_config) {
+        ESP_GOTO_ON_ERROR(i2s_channel_enable(i2s_rx_chan), err, TAG, "I2S RX enabling failed");
+    }
 
     audio_codec_i2s_cfg_t i2s_cfg = {
         .port = CONFIG_BSP_I2S_NUM,
@@ -210,10 +215,10 @@ err:
     return ret;
 }
 
-esp_err_t hosino_audio_init(const i2s_std_config_t *i2s_config)
+static esp_err_t hosino_audio_init_mode(const i2s_std_config_t *i2s_config, hosino_audio_mode_t mode)
 {
-    if ((audio_mode == BSP_AUDIO_MODE_STD_STD) &&
-            i2s_tx_chan != NULL && i2s_rx_chan != NULL && i2s_data_if != NULL) {
+    const bool duplex = mode == BSP_AUDIO_MODE_STD_STD;
+    if (audio_mode == mode && i2s_tx_chan && (i2s_rx_chan != NULL) == duplex && i2s_data_if) {
         return ESP_OK;
     }
     if (hosino_audio_has_resources()) {
@@ -229,7 +234,17 @@ esp_err_t hosino_audio_init(const i2s_std_config_t *i2s_config)
         .gpio_cfg = BSP_I2S_GPIO_CFG,
     };
     const i2s_std_config_t *config = (i2s_config != NULL) ? i2s_config : &default_config;
-    return hosino_audio_init_channels(config, config, BSP_AUDIO_MODE_STD_STD);
+    return hosino_audio_init_channels(config, duplex ? config : NULL, mode);
+}
+
+esp_err_t hosino_audio_init(const i2s_std_config_t *i2s_config)
+{
+    return hosino_audio_init_mode(i2s_config, BSP_AUDIO_MODE_STD_STD);
+}
+
+esp_err_t hosino_audio_init_speaker_only(void)
+{
+    return hosino_audio_init_mode(NULL, BSP_AUDIO_MODE_SPEAKER);
 }
 
 esp_err_t hosino_audio_init_voice_24k(void)

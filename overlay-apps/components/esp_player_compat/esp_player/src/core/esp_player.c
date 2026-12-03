@@ -14,7 +14,19 @@
 #include "player_pipeline.h"
 #include "player_submit_frame.h"
 #include "player_url.h"
+#include "hosino_network_policy.h"
 #include "esp_gmf_oal_thread.h"
+
+bool esp_player_exchange_video_frame(esp_player_handle_t player, const uint8_t *source, size_t expected_bytes,
+                                     uint8_t **replacement, size_t *capacity)
+{
+#if CONFIG_ESP_PLAYER_ENABLE_VIDEO
+    if (player && player->hosino_exchange_video_frames && player->video_side) {
+        return player_data_bus_exchange_frame(player->video_side->data_bus, source, expected_bytes, replacement, capacity);
+    }
+#endif
+    return false;
+}
 
 static void player_cmd_task(void *arg)
 {
@@ -72,6 +84,8 @@ esp_player_err_t esp_player_init(esp_player_config_t *config, esp_player_handle_
     stream->audio_render_hd = config->audio_render_hd;
     stream->video_render_hd = config->video_render_hd;
     stream->hosino_managed_mjpeg_http = config->hosino_managed_mjpeg_http;
+    stream->hosino_network_vod = config->hosino_managed_mjpeg_http && config->hosino_network_vod;
+    stream->hosino_exchange_video_frames = config->hosino_exchange_video_frames;
     stream->hosino_http_base_url = config->hosino_http_base_url;
     stream->hosino_http_authorization = config->hosino_http_authorization;
 
@@ -246,7 +260,7 @@ esp_player_err_t esp_player_set_url(esp_player_handle_t handle, const char *url)
     }
     esp_player_stream_t *stream = (esp_player_stream_t *)handle;
     if (!is_state_allowed_for_operation(stream)) {
-        ESP_LOGE(ESP_PLAYER_TAG, "Failed to set url. url: %s, state: %d", url ? url : "(null)", stream->main_state);
+        ESP_LOGE(ESP_PLAYER_TAG, "Failed to set url. url: %s, state: %d", hosino_media_log_uri(url), stream->main_state);
         return ESP_PLAYER_ERR_NOT_SUPPORT;
     }
     return _player_update_url(stream, url);

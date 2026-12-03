@@ -158,3 +158,12 @@ bool hosino_buttons_take_event(hosino_button_event_t *event)
     --event_count;
     return true;
 }
+
+bool hosino_buttons_is_pressed(hosino_button_id_t button)
+{
+    if (!initialized || !active) return false;
+    for (unsigned i = 0; i < BUTTON_COUNT; ++i) {
+        if (pins[i].id == button) return states[i].valid_press;
+    }
+    return false;
+}

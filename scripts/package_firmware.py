@@ -244,7 +244,7 @@ def main():
                 },
                 "console": {
                     "views": ["Chat", "Management"],
-                    "endpoint": "https://hosino.ume.wiki",
+                    "endpoint": "https://console.example.com",
                     "transport": "TLS 1.2 HTTPS with certificate bundle and hostname validation; no redirects",
                     "tls_dynamic_memory": "PSRAM",
                     "authentication": "Device pairing via owner-approved short code and separately persisted Bearer token; ACK only after durable NVS save; explicit password fallback can remember verified hs_sid; passwords never persisted",

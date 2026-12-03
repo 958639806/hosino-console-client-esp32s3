@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>网易云音乐 · 设备授权</title>
+<style>
+:root{font:16px Inter,"Microsoft YaHei",sans-serif;color:#242129;background:#f7f5f5}body{margin:0;display:grid;min-height:100svh;place-items:center}
+main{width:min(350px,84vw);text-align:center}h1{font-size:27px}p{min-height:1.6em;line-height:1.6}img{width:min(280px,80vw);margin:auto;border:1px solid #ddd}
+button{border:0;border-radius:2em;padding:.8em 1.8em;background:#be253f;color:white;font:inherit;cursor:pointer}button:disabled{opacity:.6}
+</style>
+<main><h1>网易云音乐设备授权</h1><p id="msg" aria-live="polite">正在检查登录状态…</p><img id="code" hidden alt="用手机网易云音乐扫一扫"><p><button id="start" hidden>生成授权码</button></p></main>
+<script>
+const msg=document.querySelector('#msg'), code=document.querySelector('#code'), start=document.querySelector('#start');
+let timer,deadline=0;
+function done(){clearTimeout(timer);code.hidden=true;start.hidden=true;msg.textContent='网易云音乐已确认授权，可以关闭此页。'}
+async function check(){
+    try {
+        let r=await fetch('/status');if(!r.ok)throw Error();
+        if((await r.json()).authenticated){done();return}
+        if(deadline && Date.now()<deadline){timer=setTimeout(check,3000);return}
+        code.hidden=true;start.hidden=false;start.disabled=false;
+        msg.textContent=deadline?'尚未收到授权，可以生成新码。':'用手机网易云音乐给当前应用授权。';
+    } catch {msg.textContent='暂时无法查询网易登录状态。';start.hidden=false;start.disabled=false;code.hidden=true;}
+}
+start.onclick=async()=>{
+    clearTimeout(timer);start.disabled=true;
+    try{const r=await fetch('/start',{method:'POST'});if(!r.ok)throw Error();
+        if((await r.json()).authenticated){done();return}
+        code.src='/qr.svg';code.hidden=false;start.hidden=true;deadline=Date.now()+90000;
+        msg.textContent='请用手机网易云音乐扫码，并确认授权。';timer=setTimeout(check,2800);
+    }catch{msg.textContent='获取授权码失败，请重试。';start.disabled=false;}
+};
+check();
+</script></html>

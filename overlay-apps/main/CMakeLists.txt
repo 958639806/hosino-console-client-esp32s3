@@ -6,10 +6,48 @@ if(CMAKE_HOST_WIN32 AND CMAKE_GENERATOR MATCHES "Ninja")
 endif()
 
 option(HOSINO_INSTALL_MEDIA_SAMPLES "Embed and install original SD test samples" OFF)
+option(HOSINO_CODEX_WATCH "Install Codex on the Apps desktop" ON)
+option(HOSINO_CO5300_SCANLINE_PROBE "Read CO5300 scanline at boot before starting LVGL" OFF)
+option(HOSINO_TE_GPIO_PROBE "Measure the panel TE signal on GPIO44 without synchronizing display transfers" OFF)
+option(HOSINO_TE_SYNC "Synchronize all LVGL updates to the CO5300 TE signal on GPIO44" OFF)
+option(HOSINO_TE_ASYNC "Render into PSRAM while a separate task presents completed updates at TE" OFF)
+option(HOSINO_TE_STOCK_SINGLE "Use the standard panel flush with one LVGL draw buffer and TE pacing" OFF)
+option(HOSINO_APPS_BUFFER_64 "Test double 64-row buffers on the 480x480 Apps firmware" OFF)
+
+if(HOSINO_TE_SYNC AND (HOSINO_TE_GPIO_PROBE OR CONFIG_HOSINO_DISPLAY_CORNERS OR NOT CONFIG_HOSINO_DISPLAY_BUFFERED))
+    message(FATAL_ERROR "TE synchronization requires the buffered display and excludes GPIO probe and corner clipping")
+endif()
+if(HOSINO_TE_ASYNC AND NOT HOSINO_TE_SYNC)
+    message(FATAL_ERROR "Asynchronous TE presentation requires HOSINO_TE_SYNC")
+endif()
+if(HOSINO_TE_STOCK_SINGLE AND (HOSINO_TE_SYNC OR HOSINO_TE_GPIO_PROBE OR CONFIG_HOSINO_DISPLAY_CORNERS OR NOT CONFIG_HOSINO_DISPLAY_BUFFERED))
+    message(FATAL_ERROR "Single-buffer TE needs the buffered BSP setup and exclusive ownership of TE pacing")
+endif()
 
 idf_component_register(
     SRCS "main.cpp" "hosino_bili_media.cpp" "qspi_clock_override.c" "hosino_sdcard_override.c" "hosino_lvgl_memory.c" "hosino_touch_override.c"
     INCLUDE_DIRS ".")
+
+if(HOSINO_CODEX_WATCH)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_CODEX_WATCH=1)
+    if(CMAKE_HOST_WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        # Xtensa GCC 14.2 can crash compiling the console's variadic parser at -O2.
+        idf_component_get_property(console_dir console COMPONENT_DIR)
+        idf_component_get_property(console_lib console COMPONENT_LIB)
+        set_property(SOURCE "${console_dir}/argtable3/argtable3.c" TARGET_DIRECTORY "${console_lib}"
+                     APPEND PROPERTY COMPILE_OPTIONS -O0 -fno-ipa-cp)
+    endif()
+endif()
+
+if(HOSINO_TE_GPIO_PROBE OR HOSINO_TE_SYNC OR HOSINO_TE_STOCK_SINGLE)
+    target_sources(${COMPONENT_LIB} PRIVATE "hosino_te_gpio_probe.c")
+endif()
+if(HOSINO_TE_SYNC OR HOSINO_TE_STOCK_SINGLE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_TE_GPIO_WAIT=1)
+endif()
+if(HOSINO_TE_GPIO_PROBE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_TE_GPIO_PROBE=1)
+endif()
 
 if(HOSINO_INSTALL_MEDIA_SAMPLES)
     target_sources(${COMPONENT_LIB} PRIVATE "hosino_media_samples.c")
@@ -53,6 +91,34 @@ endif()
 
 if(CONFIG_HOSINO_DISPLAY_BUFFERED)
     target_sources(${COMPONENT_LIB} PRIVATE "display_buffer_override.c" "hosino_lcd_staging.c")
+    if(HOSINO_TE_SYNC)
+        target_sources(${COMPONENT_LIB} PRIVATE "hosino_lcd_te_present.c")
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_TE_SYNC=1)
+    endif()
+    if(HOSINO_TE_STOCK_SINGLE)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_TE_STOCK_SINGLE=1)
+    endif()
+    if(HOSINO_TE_ASYNC)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_TE_ASYNC=1)
+        target_sources(${COMPONENT_LIB} PRIVATE "hosino_lcd_video.c")
+        target_link_libraries(${COMPONENT_LIB} INTERFACE
+            "-Wl,--wrap=lv_draw_finalize_task_creation" "-Wl,--wrap=lv_timer_handler"
+            "-Wl,--wrap=spi_bus_initialize")
+        if(CONFIG_IDF_TARGET_ESP32S3)
+            target_sources(${COMPONENT_LIB} PRIVATE "hosino_lcd_native_copy_s3.S")
+        endif()
+        target_link_libraries(${COMPONENT_LIB} INTERFACE
+            "-Wl,--wrap=esp_lcd_panel_io_tx_param"
+            "-Wl,--wrap=spi_device_queue_trans"
+            "-Wl,--undefined=__wrap_esp_lcd_panel_io_tx_param")
+    endif()
+    if(HOSINO_APPS_BUFFER_64)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_APPS_BUFFER_64=1)
+    endif()
+    if(HOSINO_CO5300_SCANLINE_PROBE)
+        target_sources(${COMPONENT_LIB} PRIVATE "hosino_co5300_scanline.c")
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE HOSINO_CO5300_SCANLINE_PROBE=1)
+    endif()
     target_link_libraries(${COMPONENT_LIB} INTERFACE
         "-Wl,--wrap=esp_lcd_panel_io_tx_color"
         "-Wl,--undefined=__wrap_esp_lcd_panel_io_tx_color")

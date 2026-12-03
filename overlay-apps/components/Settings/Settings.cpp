@@ -5,6 +5,7 @@
  */
 #include "Settings.hpp"
 #include "ui/SettingsUI.hpp"
+#include "hosino_ui_motion.h"
 #include "lvgl.h"
 #include "esp_brookesia.hpp"
 #include "esp_event.h"
@@ -268,6 +269,11 @@ namespace esp_brookesia::apps
             active_page = ActivePage::About;
             AboutPage::requestInstance(false, false)->run();
         }
+
+        // The routed panes mount a single root under the app-owned screen.
+        if (active_page != ActivePage::None && lv_obj_get_child_count(_app_screen) == 1) {
+            hosino_ui_motion_slide_in(lv_obj_get_child(_app_screen, 0), 1);
+        }
     }
 
     void Settings::close_active_page()
@@ -308,8 +314,10 @@ namespace esp_brookesia::apps
             return;
         }
         cancelNavigation();
+        const bool returning = active_page != ActivePage::None;
         close_active_page();
         create_settings_ui();
+        if (returning && page_root) hosino_ui_motion_slide_in(page_root, -1);
     }
 
     bool Settings::run(void)
@@ -365,6 +373,9 @@ namespace esp_brookesia::apps
     bool Settings::pause()
     {
         ESP_UTILS_LOGD("Pause");
+        if (_app_screen && lv_obj_is_valid(_app_screen) && lv_obj_get_child_count(_app_screen) == 1) {
+            hosino_ui_motion_stop(lv_obj_get_child(_app_screen, 0));
+        }
         _foreground = false;
         cancelNavigation();
         if (active_page == ActivePage::Bluetooth) BluetoothPage::requestInstance()->pause();

@@ -1,0 +1,17 @@
+[sections:hosino_jpeg_hot]
+entries:
+    .literal.jpeg_dec_huffman
+    .literal.jpeg_dec_proc_yuv420_0
+    .literal.idct_block_8_8
+    .text.jpeg_dec_huffman
+    .text.jpeg_dec_proc_yuv420_0
+    .text.idct_block_8_8
+
+[scheme:hosino_jpeg_hot]
+entries:
+    hosino_jpeg_hot -> iram0_text
+
+[mapping:hosino_jpeg_hot]
+archive: libesp_new_jpeg.a
+entries:
+    * (hosino_jpeg_hot)

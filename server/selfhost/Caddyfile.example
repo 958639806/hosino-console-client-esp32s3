@@ -1,0 +1,16 @@
+media.example.com {
+    handle_path /bili/* {
+        reverse_proxy 127.0.0.1:18791 {
+            header_up X-Forwarded-Proto https
+            flush_interval -1
+        }
+    }
+    handle_path /ncm/* {
+        reverse_proxy 127.0.0.1:18794 {
+            flush_interval -1
+        }
+    }
+    handle {
+        respond 404
+    }
+}

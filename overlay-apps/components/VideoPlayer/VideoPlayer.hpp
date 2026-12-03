@@ -5,17 +5,26 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "hosino_media_player.h"
+#include "hosino_playback_gesture.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "storage_service.h"
 #include "video_view_math.h"
 #include "video_rgb565_scale.h"
+#include "VideoPlaybackInfo.hpp"
 #include "systems/phone/esp_brookesia_phone_app.hpp"
 namespace esp_brookesia::apps {
 class VideoPlayer : public systems::phone::App {
 public:
     static VideoPlayer *requestInstance(bool use_status_bar = false, bool use_navigation_bar = false);
+    static void schedulePendingFrame();
+    using FramePresenter = bool (*)(lv_obj_t *, uint8_t *);
+    void setFramePresenter(FramePresenter presenter) { _frame_presenter = presenter; }
+    void setTouchCountReader(uint8_t (*reader)()) { _touch_count = reader; }
+    bool toggleInfoOverlay();
+    bool shortcutTogglePause();
+    bool shortcutToggleMenu();
     ~VideoPlayer();
 protected:
     VideoPlayer(bool use_status_bar, bool use_navigation_bar);
@@ -41,17 +50,30 @@ private:
         unsigned page;
     };
     static VideoPlayer *_instance;
+    FramePresenter _frame_presenter = nullptr;
+    uint8_t (*_touch_count)() = nullptr;
     lv_obj_t *_canvas = nullptr, *_screen = nullptr, *_viewport = nullptr;
-    lv_obj_t *_header = nullptr, *_controls = nullptr, *_hero_icon = nullptr;
+    lv_obj_t *_controls = nullptr, *_hero_icon = nullptr;
     lv_obj_t *_status_label = nullptr, *_counter_label = nullptr;
     lv_obj_t *_previous_button = nullptr, *_play_button = nullptr, *_next_button = nullptr, *_play_button_label = nullptr;
-    lv_obj_t *_files_button = nullptr, *_backward_button = nullptr, *_forward_button = nullptr;
     lv_obj_t *_progress = nullptr, *_time_label = nullptr;
-    lv_obj_t *_volume_slider = nullptr, *_volume_label = nullptr, *_scale_button = nullptr, *_scale_label = nullptr;
+    lv_obj_t *_scale_button = nullptr, *_scale_label = nullptr;
     std::atomic<hosino_video_scale_mode_t> _scale_mode{HOSINO_VIDEO_ORIGINAL};
     std::atomic<hosino_video_scale_mode_t> _scale_applied{HOSINO_VIDEO_ORIGINAL};
     std::atomic<bool> _scale_failed{false};
-    bool _volume_dragging = false;
+    VideoPlaybackInfo _clip_info;
+    HosinoPlaybackGesture _level_gesture{};
+    lv_obj_t *_level_label = nullptr;
+    bool _level_consumed = false;
+    bool _tap_pending = false;
+    bool _button_held = false;
+    uint32_t _tap_at = 0;
+    lv_point_t _tap_point{};
+    uint64_t _swipe_origin_ms = 0, _swipe_duration_ms = 0;
+    std::atomic<unsigned> _clip_revision{0};
+    unsigned _ui_clip_revision = 0;
+    int _pending_brightness = -1;
+    uint32_t _brightness_applied_at = 0, _level_shown_at = 0;
     std::atomic<int> _volume_requested{-1}, _volume_applied{50};
     std::atomic<bool> _audio_enabled{false};
     std::atomic<esp_err_t> _volume_error{ESP_OK};
@@ -74,7 +96,6 @@ private:
     alignas(LV_DRAW_BUF_ALIGN) uint16_t _placeholder_pixel = 0;
     State _last_ui_state = State::Idle;
     bool _frame_presented = false, _chrome_visible = true, _foreground = false, _restart_pending = false;
-    bool _pinch_armed = false, _pinch_applied = false, _pinch_seen = false;
     uint32_t _chrome_hide_at_ms = 0, _fps_since_ms = 0, _fps_frames = 0;
     float _video_fps = 0;
     std::atomic<bool> _canvas_detached{true};
@@ -96,12 +117,17 @@ private:
     uint16_t _frame_source_width[2] = {}, _frame_source_height[2] = {};
     hosino_video_scale_mode_t _frame_scale_mode[2] = {};
     uint32_t _frame_copy_us[2] = {};
+    bool _frame_exchanged[2] = {};
+    uint32_t _view_exchange_samples = 0;
     uint32_t _view_copy_sum_us = 0, _view_copy_max_us = 0, _view_copy_samples = 0;
     std::atomic<int> _display_buffer_index{-1}, _pending_buffer_index{-1};
     bool startWorker(); bool stopWorker(TickType_t timeout); void requestStop(); void detachCanvas(); void destroyUi();
     void updateUi(); void setChromeVisible(bool visible); void showChrome(); void updateControlState(State state, int count);
     void applyViewScale();
-    void resetPinch();
+    bool playbackActive() const;
+    void updateChromeTimer();
+    void resetLevels();
+    void updateLevels();
     void createBrowser(); void updateBrowser(); void showBrowser();
     bool postCommand(Command command, const char *path = nullptr, uint64_t seek_ms = 0);
     Command takeCommand(char *path, uint64_t *seek_ms);
@@ -112,8 +138,8 @@ private:
     static void workerTask(void *arg);
     static esp_err_t videoCallback(const hosino_media_video_frame_t *frame, void *arg);
     static void controlEvent(lv_event_t *event); static void browserEvent(lv_event_t *event);
+    static void controlHoldEvent(lv_event_t *event);
     static void seekEvent(lv_event_t *event); static void chromeEvent(lv_event_t *event); static void uiTimer(lv_timer_t *timer);
-    static void volumeEvent(lv_event_t *event);
-    static void pinchEvent(lv_event_t *event);
+    static void levelEvent(lv_event_t *event);
 };
 }

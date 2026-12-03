@@ -72,9 +72,9 @@ def private_write(path, value):
             json.dump(value, target, ensure_ascii=False)
             target.flush()
             os.fsync(target.fileno())
-        os.replace(temporary, path)
         if os.name == "posix":
-            path.chmod(0o600)
+            temporary.chmod(0o600)
+        os.replace(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
