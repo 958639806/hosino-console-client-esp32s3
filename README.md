@@ -4,11 +4,29 @@
 
 **[下载 v0.24.0 固件](https://github.com/958639806/hosino-console-client-esp32s3/releases/tag/v0.24.0)** · [首次刷机与保留设置升级](docs/FLASHING.md) · [从源码构建](docs/BUILD.md) · **[哔哩和网易云自建教程](docs/SELFHOST.md)** · [验证记录](docs/VALIDATION.md)
 
-| 桌面 · 蓝牙飞鼠入口 | 哔哩哔哩 · 发现 | 网易云音乐 · 待播放 |
-| :--: | :--: | :--: |
-| ![480×480 桌面，第二排左侧为蓝牙飞鼠](docs/screenshots/desktop.png) | ![哔哩发现页，包含全站热门、排行榜、观看历史与收藏夹](docs/screenshots/bilibili.png) | ![网易云音乐未选曲时的播放器、歌词和队列入口](docs/screenshots/music.png) |
+## 哔哩哔哩
 
-桌面是 11 月 29 日正式构建的实际送屏画面；哔哩和网易云是开发期间从同一板型抓取的应用窗口。截图保留原比例，点开可看原图。
+刷推荐时，封面角落就能看到视频时长。轻点封面或标题进入详情，播放键放在最显眼的位置，评论、相关视频、收藏和分享就在下面。想换种方式找视频，可以从底栏切到「发现」看排行榜，也可以从历史或收藏夹接着看。
+
+| 推荐 · 看封面选片 | 详情 · 播放与互动 | 发现 · 找下一部 |
+| :--: | :--: | :--: |
+| [![推荐页：左侧是视频封面和时长，右侧是标题和 UP 主](docs/screenshots/bili-feed.png)](docs/screenshots/bili-feed.png) | [![详情页：粉色播放键下方是评论、相关视频、收藏和分享](docs/screenshots/bili-detail.png)](docs/screenshots/bili-detail.png) | [![发现页：全站热门、排行榜、直播、历史和收藏夹](docs/screenshots/bilibili.png)](docs/screenshots/bilibili.png) |
+
+## 网易云音乐
+
+回到首页，底部的迷你播放器仍显示当前歌曲，点一下就能回到播放页。下面三张连起来，是从首页点开花泽香菜的《恋爱循环》，再切到歌词的样子：有对应歌词时，日文原句、罗马音和中文翻译按句排在一起，唱到哪一句就高亮哪一句。
+
+| 首页 · 迷你播放器 | 播放 · 封面与进度 | 歌词 · 跟唱 |
+| :--: | :--: | :--: |
+| [![每日推荐与最近播放，底部显示正在播放的歌曲](docs/screenshots/music-home.png)](docs/screenshots/music-home.png) | [![恋爱循环播放器：封面、歌手、音质和播放进度](docs/screenshots/music-playing.png)](docs/screenshots/music-playing.png) | [![同步歌词把原文、罗马音、中文翻译排在一起，当前句高亮](docs/screenshots/music-lyrics.png)](docs/screenshots/music-lyrics.png) |
+
+想提前看下一段词，可以上下滑动；点「回到当前」就能接着唱。音质页把所选档位和当前实际音频分开显示。想带出门听，可以在下载管理里把有下载权限的歌曲存进 TF 卡。
+
+| 翻词 · 回到当前 | 音质 · 四档选择 | 下载 · 存到 TF 卡 |
+| :--: | :--: | :--: |
+| [![手动浏览打上花火的歌词，右上角可以回到当前句](docs/screenshots/music-browse.png)](docs/screenshots/music-browse.png) | [![标准、较高、极高和无损四个音质选项](docs/screenshots/music-quality.png)](docs/screenshots/music-quality.png) | [![下载管理：歌曲下载按钮和 TF 卡离线音乐入口](docs/screenshots/music-download.png)](docs/screenshots/music-download.png) |
+
+以上为开发期间在同一板型上抓取的应用画面，保留原比例，点图可看原尺寸。也可以看[完整桌面和蓝牙飞鼠入口](docs/screenshots/desktop.png)。
 
 ## 可以怎么玩
 
