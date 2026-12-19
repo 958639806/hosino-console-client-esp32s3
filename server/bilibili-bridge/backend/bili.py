@@ -22,7 +22,8 @@ API = "https://api.bilibili.com"
 PASSPORT = "https://passport.bilibili.com"
 LIVE_API = "https://api.live.bilibili.com"
 MESSAGE_API = "https://message.bilibili.com"
-REQUEST_ORIGINS = {"main": API, "live": LIVE_API, "message": MESSAGE_API}
+REQUEST_ORIGINS = {"main": API, "live": LIVE_API, "message": MESSAGE_API,
+                   "dm": "https://api.vc.bilibili.com"}
 REFERER = "https://www.bilibili.com/"
 COOKIE_NAMES = {"SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"}
 LOGIN_COOKIES = {"SESSDATA", "bili_jct", "DedeUserID"}
@@ -79,14 +80,37 @@ def cover_url(value):
     return "https://" + parsed.hostname + parsed.path
 
 
+def avatar_url(value):
+    """Remove only an existing CDN resize recipe. The device adds its own."""
+    if isinstance(value, str) and len(value) <= 1024:
+        value = re.sub(r"@[0-9A-Za-z_!.-]{1,96}\Z", "", value)
+    url = cover_url(value)
+    return url if len(url) < 384 else ""
+
+
+def statistic(*values):
+    """Preserve real zeroes, but not '-', hidden counts or rounded display strings."""
+    for value in values:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+            value = int(value)
+        if type(value) is int and 0 <= value <= 2**53 - 1:
+            return value
+    return None
+
+
 def video_row(raw):
     owner = raw.get("owner") or raw.get("upper") or {}
     owner = owner if isinstance(owner, dict) else {}
     author_mid = raw.get("author_mid") or owner.get("mid") or raw.get("mid")
     cover = cover_url(raw.get("pic") or raw.get("cover") or "")
+    stat = raw["stat"] if isinstance(raw.get("stat"), dict) else {}
+    counts = raw["cnt_info"] if isinstance(raw.get("cnt_info"), dict) else {}
     return {"bvid": raw.get("bvid") or "", "cid": raw.get("cid"),
             "title": clean(raw.get("title")), "author": clean(raw.get("author") or owner.get("name"), 64),
-            "author_mid": author_mid if type(author_mid) is int and 0 < author_mid <= 2**53 - 1 else 0,
+            "author_mid": statistic(author_mid) or 0,
+            "author_avatar": avatar_url(owner.get("face") or raw.get("author_face") or raw.get("upic")),
+            "view_count": statistic(stat.get("view"), stat.get("play"), raw.get("play"), counts.get("play")),
+            "danmaku_count": statistic(stat.get("danmaku"), raw.get("video_review"), counts.get("danmaku")),
             "duration": duration(raw.get("duration")), "cover": cover}
 
 
@@ -134,6 +158,17 @@ def qr_display_url(link):
             and parsed.password is None and port in (None, 443),
             "qr_url_invalid", "二维码地址不受支持", 502)
     return link
+
+
+class TrackSources(list):
+    """The list holds interchangeable mirrors of ONE DASH representation.
+
+    Other encodings are candidates only before the first successful range.
+    They never share byte offsets with the selected encoding.
+    """
+    def __init__(self, tracks):
+        super().__init__(tracks[0])
+        self.alternatives = tuple(tracks[1:])
 
 
 class BiliClient:
@@ -257,7 +292,7 @@ class BiliClient:
             result = self.request("/x/web-interface/popular", {"pn": number, "ps": 10})
             rows = [video_row(row) for row in result.get("list", [])[:10] if row.get("bvid")]
             return {"items": rows, "page": number, "has_more": not result.get("no_more", len(rows) < 10)}
-        return self.cached(("feed", number), 30, load)
+        return self.cached(("feed-v2", number), 30, load)
 
     def search(self, query, number):
         number = page(number)
@@ -285,10 +320,10 @@ class BiliClient:
     def detail(self, identifier):
         raw = self.detail_raw(identifier)
         description = clean(raw.get("desc"), 512).encode("utf-8")[:512].decode("utf-8", errors="ignore")
-        stats = raw.get("stat")
-        views = stats.get("view") if isinstance(stats, dict) else None
+        stats = raw["stat"] if isinstance(raw.get("stat"), dict) else {}
         return {**video_row(raw), "description": description,
-                "view_count": views if type(views) is int and 0 <= views <= 2**53 - 1 else 0,
+                **{name + "_count": statistic(stats.get(name))
+                   for name in ("like", "coin", "favorite", "share", "reply")},
                 "pages": [{"cid": row.get("cid"), "title": clean(row.get("part")),
                            "duration": duration(row.get("duration"))} for row in raw.get("pages", [])[:100]]}
 
@@ -304,7 +339,7 @@ class BiliClient:
         if not nav["isLogin"]:
             return {"logged_in": False, "mid": None, "name": "", "avatar": "", "level": None, "vip_label": "", "coins": None}
         return {"logged_in": True, "mid": nav.get("mid"), "name": clean(nav.get("uname"), 64),
-                "avatar": nav.get("face") or "", "level": (nav.get("level_info") or {}).get("current_level"),
+                "avatar": avatar_url(nav.get("face")), "level": (nav.get("level_info") or {}).get("current_level"),
                 "vip_label": clean(((nav.get("vip") or {}).get("label") or {}).get("text"), 32),
                 "coins": nav.get("money")}
 
@@ -502,24 +537,28 @@ class BiliClient:
         dash = result.get("dash") or {}
         sources = {}
         for kind, prefix in (("video", "avc1"), ("audio", "mp4a")):
-            rows = [row for row in dash.get(kind, []) if str(row.get("codecs", "")).startswith(prefix)]
+            rows = [row for row in dash.get(kind, []) if isinstance(row, dict)
+                    and str(row.get("codecs", "")).startswith(prefix)]
             require(bool(rows), "source_codec_unavailable", "该视频暂无可用的H264/AAC音轨", 422)
-            row = min(rows, key=lambda item: int(item.get("bandwidth") or 2**60))
-            values = [row.get("baseUrl") or row.get("base_url")]
-            backups = row.get("backupUrl") or row.get("backup_url") or []
-            if isinstance(backups, (list, tuple)):
-                values.extend(backups[:2])
             from live_relay_probe import media_url
-            accepted = []
-            for value in values:
-                if not value:
-                    continue
-                try:
-                    candidate = media_url(value)
-                except ValueError:
-                    continue
-                if candidate not in accepted:
-                    accepted.append(candidate)
-            require(bool(accepted), "source_host_rejected", "视频源域名不受支持", 502)
-            sources[kind] = accepted
+            tracks = []
+            for row in sorted(rows, key=lambda item: int(item.get("bandwidth") or 2**60)):
+                values = [row.get("baseUrl") or row.get("base_url")]
+                backups = row.get("backupUrl") or row.get("backup_url") or []
+                if isinstance(backups, (list, tuple)):
+                    values.extend(backups[:2])
+                accepted = []
+                for value in values:
+                    try:
+                        candidate = media_url(value)
+                    except ValueError:
+                        continue
+                    if candidate not in accepted:
+                        accepted.append(candidate)
+                if accepted and tuple(accepted) not in tracks:
+                    tracks.append(tuple(accepted))
+                if len(tracks) == 3:
+                    break
+            require(bool(tracks), "source_host_rejected", "视频源域名不受支持", 502)
+            sources[kind] = TrackSources(tracks)
         return sources

@@ -1,6 +1,6 @@
 #include "hosino_ui_fonts.h"
 #include "SoundPage.hpp"
-#include "SettingsUI.hpp"
+#include "SettingsMeters.hpp"
 #include "esp_log.h"
 #include "../Settings.hpp"
 
@@ -45,44 +45,8 @@ namespace esp_brookesia::apps
         list1 = settings_ui::create_content_list(page_root);
         lv_obj_add_style(list1, &style_list, LV_PART_MAIN);
 
-        settings_ui::add_section(list1, "输出", style_list_text);
-
-        lv_obj_t *slider_container = lv_obj_create(list1);
-        lv_obj_add_style(slider_container, &style_list_btn, LV_PART_MAIN);
-        lv_obj_set_size(slider_container, lv_pct(100), settings_ui::CONTROL_PANEL_HEIGHT);
-        lv_obj_set_style_pad_all(slider_container, 20, LV_PART_MAIN);
-        lv_obj_clear_flag(slider_container, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_clear_flag(slider_container, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *title = lv_label_create(slider_container);
-        lv_label_set_text(title, "媒体音量");
-        lv_obj_set_style_text_font(title, &hosino_font_20, LV_PART_MAIN);
-        lv_obj_set_style_text_color(title, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
-        lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, 0);
-
-        uint32_t value = bsp_extra_codec_volume_get();
-        if (value > 95) {
-            value = 95;
-        }
-
-        label = lv_label_create(slider_container);
-        lv_label_set_text_fmt(label, "%lu%%", static_cast<unsigned long>(value));
-        lv_obj_set_style_text_font(label, &hosino_font_18, LV_PART_MAIN);
-        lv_obj_set_style_text_color(label, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_MAIN);
-        lv_obj_align(label, LV_ALIGN_TOP_RIGHT, 0, 1);
-
-        lv_obj_t *volume_slider = lv_slider_create(slider_container);
-        lv_obj_set_width(volume_slider, lv_pct(100));
-        lv_obj_set_height(volume_slider, 14);
-        lv_obj_align(volume_slider, LV_ALIGN_BOTTOM_MID, 0, -5);
-        lv_slider_set_range(volume_slider, 0, 95);
-        lv_slider_set_value(volume_slider, value, LV_ANIM_OFF);
-
-        lv_obj_set_style_bg_color(volume_slider, lv_color_hex(0x505050), LV_PART_MAIN);
-        lv_obj_set_style_bg_color(volume_slider, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_INDICATOR);
-        lv_obj_set_style_bg_color(volume_slider, lv_color_white(), LV_PART_KNOB);
-        lv_obj_set_style_pad_all(volume_slider, 7, LV_PART_KNOB);
-        lv_obj_set_style_radius(volume_slider, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+        const int value = std::clamp<int>(bsp_extra_codec_volume_get(), 0, 95);
+        auto *volume_slider = settings_ui::meters::level(list1, false, value, label);
         lv_obj_add_event_cb(volume_slider, event_handler_cb, LV_EVENT_VALUE_CHANGED, this);
         return true;
     }

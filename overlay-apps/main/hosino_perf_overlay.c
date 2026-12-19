@@ -189,11 +189,11 @@ void hosino_perf_overlay_init(lv_display_t *disp)
     lv_obj_remove_flag(s_label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_label, LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING);
     lv_obj_set_style_text_font(s_label, &hosino_font_14, 0);
-    lv_obj_set_style_text_color(s_label, lv_color_white(), 0);
+    lv_obj_set_style_text_color(s_label, lv_color_hex(0xdce6ff), 0);
     lv_obj_set_style_text_align(s_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_bg_color(s_label, lv_color_black(), 0);
+    lv_obj_set_style_bg_color(s_label, lv_color_hex(0x1d2b47), 0);
     lv_obj_set_style_bg_opa(s_label, LV_OPA_90, 0);
-    lv_obj_set_style_radius(s_label, 6, 0);
+    lv_obj_set_style_radius(s_label, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_pad_hor(s_label, 4, 0);
     lv_obj_set_style_pad_ver(s_label, 2, 0);
     lv_obj_set_style_border_width(s_label, 0, 0);

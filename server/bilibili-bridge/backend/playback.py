@@ -27,6 +27,7 @@ FRAME_RATES = (12, 15, 20, 24, 30)
 PCM_SAMPLE_RATES = {176: 11025, 353: 22050, 706: 44100}
 DEFAULT_AUDIO_KBPS = 353
 QUALITIES = (2, 4, 8, 12, 20, 31)
+MAX_NATIVE_RESAMPLES = 3
 # Opt-in only: keep both advertised resolutions and the user's video budget.
 # These are finite compatibility choices, not network-throughput estimates.
 ADAPTIVE_FPS = {"standard": (15, 10, 8, 5), "clear": (12, 10, 8, 5)}
@@ -161,15 +162,31 @@ class CDNHandler(BaseHTTPRequestHandler):
             self.connection.settimeout(2)
             start, end = request_range(self.headers.get("Range"), 512 * 1024 if kind == "video" else 128 * 1024)
             row["range_start"], row["range_end"] = start, end
-            url = job.sources[kind][0]
+            # Never concatenate two encodings. Once a 206 is committed the
+            # job only keeps mirrors of that exact representation. A different
+            # representation is eligible on the first byte-zero request only.
+            with job.lock:
+                initial = job.sources[kind]
+                selected = tuple(initial)
+                alternatives = getattr(initial, "alternatives", ()) if not start else ()
+            trials = deque((url, selected) for url in selected)
+            for track in alternatives:
+                trials.append((track[0], track))
+            transfer_deadline = min(job.deadline, started + 8)
             for _ in range(4):
-                require(not job.stopped.is_set() and generation == job.nonce and time.monotonic() < job.deadline,
+                require(not job.stopped.is_set() and generation == job.nonce and time.monotonic() < transfer_deadline,
                         "playback_stopped", "播放已经停止", 409)
-                media_url(url)
+                if not trials:
+                    break
+                url, track = trials.popleft()
+                try:
+                    media_url(url)
+                except ValueError:
+                    continue
                 status, header_bytes, expected, received = 0, 0, None, 0
+                row["error"] = row["curl_error_code"] = None
                 headers = {}
                 redirect = None
-                transfer_deadline = min(job.deadline, time.monotonic() + 8)
                 handle = Curl()
 
                 def header(data):
@@ -187,9 +204,21 @@ class CDNHandler(BaseHTTPRequestHandler):
                         elif not line and status >= 200:
                             row["statuses"].append(status)
                             if status in (301, 302, 303, 307, 308):
-                                redirect = media_url(urljoin(url, headers.get("location", "")))
+                                if not headers.get("location"):
+                                    return CURL_WRITEFUNC_ERROR
+                                redirect = media_url(urljoin(url, headers["location"]))
                             elif status == 206:
                                 expected = valid_response(headers, start, end)
+                                with job.lock:
+                                    current = job.sources[kind]
+                                    if (sent or generation != job.nonce or job.stopped.is_set()
+                                            or (current is not initial and set(current) != set(track))):
+                                        row["error"] = "source_changed"
+                                        return CURL_WRITEFUNC_ERROR
+                                    job.sources[kind] = sorted(track, key=lambda value: value != url)
+                                # A downstream exception can leave even the
+                                # headers partially sent. Never append a retry.
+                                sent = True
                                 row["expected_bytes"] = expected
                                 self.send_response(206)
                                 row["local_status"] = 206
@@ -203,7 +232,6 @@ class CDNHandler(BaseHTTPRequestHandler):
                                     return CURL_WRITEFUNC_ERROR
                                 self.connection.settimeout(min(2, remaining))
                                 self.end_headers()
-                                sent = True
                             else:
                                 row["error"] = "upstream_http_" + str(status)
                                 return CURL_WRITEFUNC_ERROR
@@ -255,7 +283,7 @@ class CDNHandler(BaseHTTPRequestHandler):
                     # finite small ranges plus a strict native timeout so even
                     # a stall without another WRITEFUNCTION releases its slot.
                     handle.setopt(CurlOpt.CONNECTTIMEOUT, 4)
-                    handle.setopt(CurlOpt.TIMEOUT, max(1, min(8, int(job.deadline - time.monotonic()))))
+                    handle.setopt(CurlOpt.TIMEOUT_MS, max(1, int(1000 * (transfer_deadline - time.monotonic()))))
                     handle.setopt(CurlOpt.LOW_SPEED_LIMIT, 1024)
                     handle.setopt(CurlOpt.LOW_SPEED_TIME, 4)
                     handle.setopt(CurlOpt.MAX_RECV_SPEED_LARGE, 1024 * 1024 if kind == "video" else 256 * 1024)
@@ -269,14 +297,16 @@ class CDNHandler(BaseHTTPRequestHandler):
                             row["cancelled"] = True
                         elif not redirect and not row["error"]:
                             row["error"] = "curl_" + type(exc).__name__
-                        if not redirect and not sent:
-                            raise ApiError("source_transfer", "上游视频读取失败", 502) from None
+                    if sent:
+                        break
+                    if row["cancelled"] or status in (401, 403, 412, 429) or row["error"] == "source_changed":
+                        break
                     if redirect:
-                        url = redirect
-                        continue
-                    break
+                        trials.appendleft((redirect, track))
                 finally:
                     handle.close()
+            if not sent:
+                raise ApiError("source_transfer", "上游视频读取失败", 502)
         except Exception as exc:
             if not row["error"] and not job.stopped.is_set() and generation == job.nonce:
                 row["error"] = type(exc).__name__
@@ -477,6 +507,7 @@ class Playback:
                 self.source_condition.wait(min(remaining, 0.05 if pending else remaining))
 
     def preparation_remaining(self):
+        require(not self.stopped.is_set(), "playback_stopped", "播放已经停止", 409)
         remaining = self.created + PREPARE_SECONDS - time.monotonic()
         require(remaining > 0, "prepare_timeout", "视频预处理超过时间限制", 504)
         return remaining
@@ -492,10 +523,40 @@ class Playback:
         packets = self.probe_sample(sample, timeout=min(5, self.preparation_remaining()))
         measured = sample_statistics(packets, sample_seconds, fps)
         self.preparation_remaining()
+        if self.native_aspect:
+            measured["width"], measured["height"] = self.video_geometry
         self.sample_attempts.append({"quality": quality, "fps": fps, **measured})
         self.quality = quality
         self.sample_kbps, self.sample_peak_kbps = measured["average_video_kbps"], measured["peak_1s_video_kbps"]
         return self.sample_kbps <= self.target_kbps
+
+    def fit_native_budget(self, sample_seconds, sample):
+        """Try smaller square-pixel rasters only after a complete over-budget q31.
+
+        The estimate selects a trial size only. A second, full encode must
+        fit the original budget before we can publish its exact dimensions.
+        Avoid accumulating aspect error by always using the first ratio.
+        """
+        original_w, original_h = self.video_geometry
+        for _ in range(MAX_NATIVE_RESAMPLES):
+            self.preparation_remaining()
+            width, height = self.video_geometry
+            scale = min(0.94, (0.90 * self.target_kbps / self.sample_kbps) ** 0.5)
+            # Widths divisible by 16 can use the watch's faster MCU path.
+            # Use even widths for narrow portraits when alignment costs too much.
+            ideal = width * scale
+            aligned = int(ideal) // 16 * 16
+            new_w = aligned if aligned >= ideal * 0.93 else int(ideal) // 2 * 2
+            new_h = 2 * round(new_w * original_h / (2 * original_w))
+            if (new_w < 2 or new_h < 2 or new_w >= width or new_h >= height
+                    or max(new_w, new_h) < 128
+                    or abs(new_h * original_w - new_w * original_h) > 0.015 * new_w * original_h):
+                break
+            # probe_sample still rejects any codec, SAR or size mismatch.
+            self.video_geometry = (new_w, new_h)
+            if self.calibrate_sample(QUALITIES[-1], self.profile["fps"], sample_seconds, sample):
+                return True
+        return False
 
     def prepare(self):
         try:
@@ -516,15 +577,17 @@ class Playback:
                 fits = self.calibrate_sample(quality, self.requested_video_fps, sample_seconds, sample)
                 if fits:
                     break
-            # Only an actual, complete q31 sample above the unchanged ceiling
-            # can enter the fallback. Old clients never take this branch.
+            # Do not combine frame-rate and geometry changes. A fixed-canvas
+            # client has no way to learn an alternative picture size.
             if not fits and self.allow_adaptive_fps:
                 for fps in ADAPTIVE_FPS[self.profile_name]:
                     fits = self.calibrate_sample(QUALITIES[-1], fps, sample_seconds, sample)
                     if fits:
                         break
+            elif not fits and self.native_aspect:
+                fits = self.fit_native_budget(sample_seconds, sample)
             require(fits, "bitrate_unattainable",
-                    "该内容在所选码率和允许帧率下仍过大，请选择其他内容或调整播放设置", 422)
+                    "视频仍超出码率上限，请降低帧率或提高视频码率", 422)
             sample.unlink(missing_ok=True)
             self.wait_sources_idle("before_ready", timeout=min(9, self.preparation_remaining()))
             with self.lock:

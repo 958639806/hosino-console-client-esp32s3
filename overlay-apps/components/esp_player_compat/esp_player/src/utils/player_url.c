@@ -513,6 +513,9 @@ static esp_player_err_t player_get_input_io(esp_player_stream_t *stream, const c
             cfg.hosino_managed_live = stream->hosino_managed_mjpeg_http;
             cfg.hosino_allowed_base_url = stream->hosino_http_base_url;
             cfg.hosino_authorization = stream->hosino_http_authorization;
+            // TLS bursts share core 0 with the UI. Let touch and frame
+            // presentation run between reads even while the socket is full.
+            if (player_is_douyin_feed(stream)) cfg.io_cfg.thread.prio = 6;
             ret = (esp_gmf_io_http_init(&cfg, &stream->input_handle) == ESP_GMF_ERR_OK) ? ESP_PLAYER_ERR_OK : ESP_PLAYER_ERR_FAIL;
 #endif  /* CONFIG_ESP_PLAYER_ENABLE_HTTP_IO */
             break;

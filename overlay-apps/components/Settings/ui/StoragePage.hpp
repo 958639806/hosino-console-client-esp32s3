@@ -55,6 +55,8 @@ private:
         uint32_t app_partition_bytes;
         uint32_t app_image_bytes;
         uint32_t unallocated_flash_bytes;
+        uint32_t nvs_bytes;
+        size_t nvs_available;
         size_t nvs_used;
         size_t nvs_total;
         bool nvs_valid;
@@ -83,6 +85,10 @@ private:
 
     lv_obj_t *page_root = nullptr;
     lv_obj_t *list = nullptr;
+    lv_obj_t *app_meter = nullptr;
+    lv_obj_t *app_meter_label = nullptr;
+    lv_obj_t *card_meter = nullptr;
+    lv_obj_t *card_meter_label = nullptr;
     lv_obj_t *status_value = nullptr;
     lv_obj_t *card_value = nullptr;
     lv_obj_t *filesystem_value = nullptr;
@@ -90,8 +96,11 @@ private:
     lv_obj_t *flash_value = nullptr;
     lv_obj_t *app_size_value = nullptr;
     lv_obj_t *app_partition_value = nullptr;
+    lv_obj_t *app_free_value = nullptr;
     lv_obj_t *unallocated_value = nullptr;
     lv_obj_t *nvs_value = nullptr;
+    lv_obj_t *nvs_size_value = nullptr;
+    lv_obj_t *nvs_free_value = nullptr;
     lv_obj_t *internal_ram_value = nullptr;
     lv_obj_t *psram_value = nullptr;
     lv_timer_t *memory_timer = nullptr;

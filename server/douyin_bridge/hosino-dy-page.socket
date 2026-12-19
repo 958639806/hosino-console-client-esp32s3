@@ -1,0 +1,11 @@
+[Unit]
+Description=Local Douyin page reader socket
+[Socket]
+ListenStream=/run/hosino-dy-page.sock
+Accept=yes
+MaxConnections=1
+SocketUser=hosino
+SocketMode=0600
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

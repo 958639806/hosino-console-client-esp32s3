@@ -7,16 +7,16 @@
 #include "PowerPage.hpp"
 
 #include "../Settings.hpp"
-#include "SettingsUI.hpp"
+#include "SettingsMeters.hpp"
 #include "system_status.hpp"
+#include <cstring>
+#include <cstdio>
 
 #ifdef ESP_UTILS_LOG_TAG
 #undef ESP_UTILS_LOG_TAG
 #endif
 #define ESP_UTILS_LOG_TAG "BS:PowerPage"
 #include "esp_lib_utils.h"
-
-LV_IMG_DECLARE(battery);
 
 namespace esp_brookesia::apps {
 
@@ -28,12 +28,21 @@ enum TelemetryRow {
     TELEMETRY_ROW_COUNT,
 };
 
+// Telemetry is sampled once a second. Leave unchanged rows out of the
+// invalidation list so a stable PMU does not redraw the entire screen.
+void updateText(lv_obj_t *label, const char *text)
+{
+    if (std::strcmp(lv_label_get_text(label), text)) lv_label_set_text(label, text);
+}
+
 void setNumericValue(lv_obj_t *label, int value, const char *unit)
 {
     if (value < 0) {
-        lv_label_set_text(label, "不可用");
+        updateText(label, "不可用");
     } else {
-        lv_label_set_text_fmt(label, "%d %s", value, unit);
+        char out[32];
+        std::snprintf(out, sizeof(out), "%d %s", value, unit);
+        updateText(label, out);
     }
 }
 
@@ -41,7 +50,7 @@ void setAdcVoltage(lv_obj_t *label, const brookesia::system_status::PmuTelemetry
                    unsigned channel_bit, int millivolts)
 {
     if (pmu.adc_config_valid && !(pmu.adc_channels & (1U << channel_bit))) {
-        lv_label_set_text(label, "ADC 未启用");
+        updateText(label, "ADC 未启用");
     } else {
         setNumericValue(label, millivolts, "mV");
     }
@@ -123,16 +132,31 @@ bool PowerPage::run()
     list = settings_ui::create_content_list(page_root);
     lv_obj_add_style(list, &style_list, LV_PART_MAIN);
 
-    settings_ui::add_section(list, "电池", style_section);
-    percent_value = getValueLabel(
-        settings_ui::add_info_row(list, &battery, "电量", "--", style_row)
-    );
-    charge_value = getValueLabel(
-        settings_ui::add_info_row(list, nullptr, "状态", "正在读取…", style_row)
-    );
-    present_value = getValueLabel(
-        settings_ui::add_info_row(list, nullptr, "电池连接", "未知", style_row)
-    );
+    using namespace settings_ui::meters;
+    auto *card = surface(list, 164);
+    gauge = lv_arc_create(card);
+    lv_obj_remove_style_all(gauge);
+    lv_obj_set_size(gauge, 136, 136);
+    lv_obj_align(gauge, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_obj_remove_flag(gauge, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_arc_set_rotation(gauge, 130);
+    lv_arc_set_bg_angles(gauge, 0, 280);
+    lv_arc_set_range(gauge, 0, 100);
+    lv_arc_set_value(gauge, 0);
+    for (auto part : {LV_PART_MAIN, LV_PART_INDICATOR}) {
+        lv_obj_set_style_arc_width(gauge, 10, part);
+        lv_obj_set_style_arc_rounded(gauge, true, part);
+    }
+    lv_obj_set_style_arc_color(gauge, lv_color_hex(0x343b48), LV_PART_MAIN);
+    percent_value = caption(gauge, "--", &lv_font_montserrat_32, LV_ALIGN_CENTER, 0, -5);
+    caption(gauge, "电量", &hosino_font_16, LV_ALIGN_CENTER, 0, 29, settings_ui::COLOR_SECONDARY_TEXT);
+    caption(card, "状态", &hosino_font_16, LV_ALIGN_TOP_LEFT, 185, 25, settings_ui::COLOR_SECONDARY_TEXT);
+    charge_value = caption(card, "正在读取…", &hosino_font_20, LV_ALIGN_TOP_LEFT, 185, 54);
+    caption(card, "电池连接", &hosino_font_18, LV_ALIGN_BOTTOM_LEFT, 185, -26, settings_ui::COLOR_SECONDARY_TEXT);
+    present_value = caption(card, "未知", &hosino_font_18, LV_ALIGN_BOTTOM_RIGHT, -26, -26);
+    auto *divider = surface(card, 1, 0x343945);
+    lv_obj_set_width(divider, lv_pct(48));
+    lv_obj_align(divider, LV_ALIGN_TOP_RIGHT, -26, 98);
 
     settings_ui::add_section(list, "AXP2101 实时测量", style_section);
     const char *measurement_names[] = {"USB 输入", "电池电压", "输入电压", "系统电压", "PMU 温度"};
@@ -179,6 +203,8 @@ bool PowerPage::close()
         lv_obj_delete(page_root);
         page_root = nullptr;
         list = nullptr;
+        gauge = nullptr;
+        last_percent = -2;
         percent_value = nullptr;
         charge_value = nullptr;
         present_value = nullptr;
@@ -208,36 +234,48 @@ void PowerPage::refreshValues()
     }
 
     brookesia::system_status::Snapshot snapshot = {};
-    if (!brookesia::system_status::get_snapshot(snapshot)) {
-        lv_label_set_text(percent_value, "--");
-        lv_label_set_text(charge_value, "暂不可用");
-        lv_label_set_text(present_value, "未知");
-        lv_label_set_text(wifi_value, "暂不可用");
-        lv_label_set_text(rssi_value, "--");
+    const bool available = brookesia::system_status::get_snapshot(snapshot);
+    const int percent = available && snapshot.battery_valid && snapshot.battery_present &&
+                        snapshot.battery_percent >= 0 && snapshot.battery_percent <= 100 ?
+                        snapshot.battery_percent : -1;
+    if (last_percent != percent) {
+        last_percent = percent;
+        lv_arc_set_value(gauge, std::max(0, percent));
+        lv_obj_set_style_arc_color(gauge, lv_color_hex(percent < 0 ? 0x343b48 :
+                                   percent <= 15 ? 0xff6a60 : 0x45d999), LV_PART_INDICATOR);
+        if (percent < 0) updateText(percent_value, "--");
+        else lv_label_set_text_fmt(percent_value, "%d%%", percent);
+    }
+    if (!available) {
+        updateText(charge_value, "暂不可用");
+        updateText(present_value, "未知");
+        updateText(wifi_value, "暂不可用");
+        updateText(rssi_value, "--");
         for (auto *value : telemetry_values) {
-            lv_label_set_text(value, "不可用");
+            updateText(value, "不可用");
         }
         return;
     }
 
     const auto &pmu = snapshot.pmu;
-    lv_label_set_text(telemetry_values[INPUT_PRESENT], pmu.status_valid ?
+    updateText(telemetry_values[INPUT_PRESENT], pmu.status_valid ?
                       (pmu.vbus_present ? "已接入" : "未接入") : "不可用");
     setAdcVoltage(telemetry_values[BATTERY_VOLTAGE], pmu, 0, pmu.battery_voltage_mv);
     setAdcVoltage(telemetry_values[INPUT_VOLTAGE], pmu, 2, pmu.vbus_voltage_mv);
     setAdcVoltage(telemetry_values[SYSTEM_VOLTAGE], pmu, 3, pmu.system_voltage_mv);
     if (pmu.adc_config_valid && !(pmu.adc_channels & (1U << 4))) {
-        lv_label_set_text(telemetry_values[DIE_TEMPERATURE], "ADC 未启用");
+        updateText(telemetry_values[DIE_TEMPERATURE], "ADC 未启用");
     } else if (pmu.temperature_valid) {
         // This is the PMU die temperature, not the battery or ESP32 temperature.
         const int tenths = pmu.die_temperature_tenths_c;
         const int magnitude = tenths < 0 ? -tenths : tenths;
-        lv_label_set_text_fmt(telemetry_values[DIE_TEMPERATURE], "%s%d.%d C",
-                              tenths < 0 ? "-" : "", magnitude / 10, magnitude % 10);
+        char out[32];
+        std::snprintf(out, sizeof(out), "%s%d.%d °C", tenths < 0 ? "-" : "", magnitude / 10, magnitude % 10);
+        updateText(telemetry_values[DIE_TEMPERATURE], out);
     } else {
-        lv_label_set_text(telemetry_values[DIE_TEMPERATURE], "不可用");
+        updateText(telemetry_values[DIE_TEMPERATURE], "不可用");
     }
-    lv_label_set_text(telemetry_values[CHARGER_ENABLED], pmu.charger_config_valid ?
+    updateText(telemetry_values[CHARGER_ENABLED], pmu.charger_config_valid ?
                       (pmu.charger_enabled ? "已启用" : "已关闭") : "不可用");
     setNumericValue(telemetry_values[TARGET_VOLTAGE], pmu.charge_target_mv, "mV");
     setNumericValue(telemetry_values[CHARGE_CURRENT], pmu.charge_current_ma, "mA");
@@ -245,32 +283,31 @@ void PowerPage::refreshValues()
     setNumericValue(telemetry_values[INPUT_CURRENT_LIMIT], pmu.input_current_limit_ma, "mA");
 
     if (!snapshot.battery_valid) {
-        lv_label_set_text(percent_value, "--");
-        lv_label_set_text(charge_value, "未知");
-        lv_label_set_text(present_value, "未知");
+        updateText(charge_value, "未知");
+        updateText(present_value, "未知");
     } else if (!snapshot.battery_present) {
-        lv_label_set_text(percent_value, "--");
-        lv_label_set_text(charge_value, "未连接电池");
-        lv_label_set_text(present_value, "否");
+        updateText(charge_value, "未连接电池");
+        updateText(present_value, "否");
     } else {
-        lv_label_set_text_fmt(percent_value, "%d%%", snapshot.battery_percent);
-        lv_label_set_text(charge_value, chargeStateText(snapshot));
-        lv_label_set_text(present_value, "是");
+        updateText(charge_value, chargeStateText(snapshot));
+        updateText(present_value, "是");
     }
 
     if (!snapshot.wifi_enabled) {
-        lv_label_set_text(wifi_value, "已关闭");
-        lv_label_set_text(rssi_value, "--");
+        updateText(wifi_value, "已关闭");
+        updateText(rssi_value, "--");
     } else if (snapshot.wifi_connected) {
-        lv_label_set_text(wifi_value, "已连接");
+        updateText(wifi_value, "已连接");
         if (snapshot.wifi_rssi > -127) {
-            lv_label_set_text_fmt(rssi_value, "%d dBm", snapshot.wifi_rssi);
+            char out[24];
+            std::snprintf(out, sizeof(out), "%d dBm", snapshot.wifi_rssi);
+            updateText(rssi_value, out);
         } else {
-            lv_label_set_text(rssi_value, "正在获取…");
+            updateText(rssi_value, "正在获取…");
         }
     } else {
-        lv_label_set_text(wifi_value, snapshot.wifi_reconnect_paused ? "已手动断开" : "未连接");
-        lv_label_set_text(rssi_value, "--");
+        updateText(wifi_value, snapshot.wifi_reconnect_paused ? "已手动断开" : "未连接");
+        updateText(rssi_value, "--");
     }
 }
 

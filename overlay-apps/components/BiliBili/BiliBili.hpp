@@ -71,7 +71,7 @@ private:
         Popular, Ranking, Dynamics, History, WatchLater, Related, Comments, Author, AuthorVideos, Share, Shortcuts, SearchStart, LocalHistory,
         HotSearch, AnimeSchedule, KeyActions, CommentThread, CommentComposer, DanmakuOptions,
         Extra, ExtraHub, ExtraSearch, ExtraImage, ExtraText, InteractionConfirm, ActivityComposer, Offline, OfflineItem, OfflineProgress,
-        WearMenu, WearSettings, OfflineOptions };
+        WearMenu, WearSettings, OfflineOptions, Quick, Preferences, Inbox, Conversation, DirectCompose, DirectReview, DirectTools };
     enum class Action : uintptr_t { Back=1, Home, Search, Profile, Settings, Save, Query,
         Previous, Next, Select, Play, Part, Login, Logout, Folders, Favorite, Remove,
         PickFolder, Pause, Options, Quality, Rate, FrameRate, AudioRate, ApplyVod, Fit, Seek, Keyboard, Rotate, Danmaku,
@@ -84,7 +84,9 @@ private:
         ExtraImage, ExtraZoom, ExtraRelated, ExtraPlayLive, InteractionAsk, InteractionSend, InteractionResolve,
         ActivityCompose, OfflineOpen, OfflineStart, OfflineCancel, OfflineSelect, OfflinePlay, OfflineRemove,
         EmotePanel, InsertEmote, Speech, WearMenu, WearSettings, WearMenuPick, WearTheme, WearLanding, WearMenuMove, WearSave,
-        OfflineConfirm };
+        OfflineConfirm, Channel, Quick, ExpandVideo, CardMenu, CardLater, CardAuthor, CardShare, DismissCard,
+        Preferences, Preference, Inbox, DirectAuthor, DirectOpen, DirectCompose, DirectReview, DirectSend,
+        DirectRead, DirectHistory, DirectRefresh, DirectCheck, DirectResolve, DirectMedia, DirectProfile, DirectNotice, DirectTools, DirectIntent };
     static void event(lv_event_t *);
     static void playerTouch(lv_event_t *);
     static void pageTouch(lv_event_t *);
@@ -260,11 +262,21 @@ private:
     lv_obj_t *_speechLabel=nullptr;
     BiliSpeech _speech;
     bili::BiliSmallScreenPrefs _smallScreen;
+    bili::ExperiencePrefs _experience;
     bili::BiliThemePalette _palette=bili::BiliSmallScreenPrefs::palette(bili::BiliTheme::Night);
     bili::BiliPageSwipe _pageSwipe;
     bili::BiliTopbarScroll _topbarScroll;
     lv_obj_t *_headerTitle=nullptr;
     bool _suppressPageClick=false, _compactBody=false;
+#include "BiliDirectDecl.inc"
+#include "BiliFeedDecl.inc"
+    void showCardActions(int index);
+    void dismissCardActions();
+    int _menuIndex=-1;
+    lv_obj_t *_cardActions=nullptr;
+#include "BiliMineDecl.inc"
+#include "BiliDetailDecl.inc"
+#include "BiliInlineDecl.inc"
     alignas(LV_DRAW_BUF_ALIGN) uint16_t _placeholder=0;
 };
 } // namespace esp_brookesia::apps

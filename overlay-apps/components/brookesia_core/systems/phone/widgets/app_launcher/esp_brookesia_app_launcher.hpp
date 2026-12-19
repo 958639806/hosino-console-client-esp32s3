@@ -35,7 +35,7 @@ struct AppLauncherData {
         uint8_t enable_swipe_preview: 1;
         uint8_t enable_swipe_band_refresh: 1; // Transparent icon pages over a stationary background.
         uint8_t enable_fast_swipe: 1; // Enabled when the async display worker is active.
-        uint8_t enable_page_cache: 1; // Static launcher pages on a solid background.
+        uint8_t enable_page_cache: 1; // Cache complete, opaque launcher pages.
     } flags;
 };
 
@@ -95,6 +95,9 @@ private:
     bool togglePageIconClickable(uint8_t page_index, bool clickable);
     bool toggleCurrentPageIconClickable(bool clickable);
     bool updateActiveSpot(void);
+    void updatePageMarker(int scroll_x);
+    static void drawPageMarker(lv_event_t *event);
+    static void drawWallpaperTop(lv_event_t *event);
     bool updateByNewData(void);
     static constexpr size_t MaxSwipeBands = 8;
     bool collectSwipeBands(const lv_area_t &viewport, lv_area_t (&bands)[MaxSwipeBands], size_t &count) const;
@@ -119,6 +122,8 @@ private:
     static void onDataUpdateEventCallback(lv_event_t *event);
     static void onPageTouchEventCallback(lv_event_t *event);
     static void onDisplayRefreshStart(lv_event_t *event);
+    static void checkGridCover(lv_event_t *event);
+    static bool hasOnlyGridListener(lv_obj_t *table);
     static void onSwipeSettleFrame(void *launcher, int32_t x);
     static void onSwipeSettleComplete(lv_anim_t *animation);
 
@@ -133,7 +138,13 @@ private:
     int _swipe_start_x = -1;
     int _swipe_pending_x = -1;
     uint32_t _swipe_draw_tick = 0;
+    uint32_t _swipe_sample_tick = 0;
+    int _swipe_sample_x = 0;
+    int _swipe_velocity = 0; // signed pixels per second
+    int _settle_slope = 0; // initial slope of normalized cubic, Q10
+    int _marker_offset = 0;
     bool _swipe_refresh_hook = false;
+    bool _restore_parent_clip = false;
     struct {
         uint64_t pixels, viewport_pixels;
         uint32_t areas, band_frames, full_frames;
@@ -141,6 +152,7 @@ private:
     gui::LvObjSharedPtr _main_obj;
     gui::LvObjSharedPtr _table_obj;
     gui::LvObjSharedPtr _indicator_obj;
+    gui::LvObjSharedPtr _wallpaper_top;
     std::vector <MixObject> _mix_objs;
     std::map <int, MixIcon> _id_mix_icon_map;
 };

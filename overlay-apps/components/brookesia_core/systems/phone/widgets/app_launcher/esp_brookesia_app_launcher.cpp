@@ -32,6 +32,55 @@ using namespace esp_brookesia::gui;
 
 namespace esp_brookesia::systems::phone {
 
+namespace {
+constexpr int HomeWidth = 480;
+constexpr int HomeTop = 16;
+constexpr int HomeGridHeight = 320;
+constexpr int HomeFooterHeight = 96;
+constexpr int MarkerPitch = 19;
+constexpr int MarkerCenterY = 36;
+alignas(16) const uint16_t homeWallpaper[] = {
+#include "hosino_aurora.inc"
+};
+static_assert(sizeof(homeWallpaper) == 2 * HomeWidth * 480);
+// The status bar and its lower margin already present rows 0..63.
+constexpr auto *auroraPixels = homeWallpaper + (48 + HomeTop) * HomeWidth;
+static_assert(48 + HomeTop + HomeGridHeight + HomeFooterHeight == 480);
+
+// Status, grid and footer use one stationary RGB565 asset in flash.
+lv_image_dsc_t auroraImage(int y, int height)
+{
+    lv_image_dsc_t image{};
+    image.header.magic = LV_IMAGE_HEADER_MAGIC;
+    image.header.cf = LV_COLOR_FORMAT_RGB565;
+    image.header.w = HomeWidth;
+    image.header.h = height;
+    image.header.stride = HomeWidth * sizeof(uint16_t);
+    image.data_size = image.header.stride * height;
+    image.data = reinterpret_cast<const uint8_t *>(auroraPixels + y * HomeWidth);
+    return image;
+}
+const auto auroraGrid = auroraImage(0, HomeGridHeight);
+const auto auroraFooter = auroraImage(HomeGridHeight, HomeFooterHeight);
+
+bool usesAurora(const AppLauncherData &data)
+{
+    return data.flags.enable_swipe_preview && data.main.y_start == 48 &&
+           data.main.size.width == HomeWidth && data.table.size.width == HomeWidth &&
+           data.main.size.height == HomeTop + HomeGridHeight + HomeFooterHeight;
+}
+
+bool fixedWallpaper(const AppLauncherData &data)
+{
+    return usesAurora(data);
+}
+} // namespace
+
+extern "C" const uint16_t *hosino_home_wallpaper_pixels(void)
+{
+    return homeWallpaper;
+}
+
 static constexpr int32_t SWIPE_FRAME_MS = 28;
 
 static bool hasPlainSwipeGeometry(const lv_obj_t *obj)
@@ -44,12 +93,87 @@ static bool hasPlainSwipeGeometry(const lv_obj_t *obj)
            lv_obj_get_style_transform_skew_y(obj, LV_PART_MAIN) == 0;
 }
 
-static bool isTransparentSwipeContainer(const lv_obj_t *obj)
+static bool isPlainSwipeContainer(const lv_obj_t *obj, const lv_image_dsc_t *background = nullptr)
 {
     return hasPlainSwipeGeometry(obj) && lv_obj_get_ext_draw_size(obj) == 0 &&
            lv_obj_get_style_bg_opa(obj, LV_PART_MAIN) == LV_OPA_TRANSP &&
-           !lv_obj_get_style_bg_image_src(obj, LV_PART_MAIN) &&
+           lv_obj_get_style_bg_image_src(obj, LV_PART_MAIN) == background &&
            lv_obj_get_style_border_width(obj, LV_PART_MAIN) == 0;
+}
+
+// A strip straddling two pages fails LVGL's per-object cover test. The
+// launcher, however, knows that its contiguous RGB565 tiles cover the strip.
+// Check the actual visible rectangles (also during cache warm-up) before
+// bypassing the default transparent-container verdict. A gap, transform,
+// fade, extra listener or unexpected source retains normal LVGL rendering.
+static bool opaqueGridTile(const lv_obj_t *obj)
+{
+    return !lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) &&
+           lv_obj_get_layer_type(obj) == LV_LAYER_TYPE_NONE &&
+           lv_obj_get_style_opa(obj, LV_PART_MAIN) == LV_OPA_COVER &&
+           !lv_obj_get_style_clip_corner(obj, LV_PART_MAIN);
+}
+
+void AppLauncher::checkGridCover(lv_event_t *event)
+{
+    auto *launcher = static_cast<AppLauncher *>(lv_event_get_user_data(event));
+    auto *table = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+    const auto *area = lv_event_get_cover_area(event);
+    if (!area || !usesAurora(launcher->_data) || lv_obj_get_event_count(table) != 1 ||
+            lv_obj_get_style_clip_corner(table, LV_PART_MAIN)) return;
+    if (fixedWallpaper(launcher->_data)) {
+        // No page is opaque. Only the viewport's native, unscaled RGB565
+        // backing can cover a strip. Preserve normal LVGL checks on a fade,
+        // missing image, transformed widget or unexpected size.
+        lv_area_t rect;
+        lv_obj_get_coords(table, &rect);
+        if (opaqueGridTile(table) && isPlainSwipeContainer(table, &auroraGrid) &&
+                lv_obj_get_style_bg_image_opa(table, LV_PART_MAIN) == LV_OPA_COVER &&
+                lv_obj_get_style_radius(table, LV_PART_MAIN) == 0 &&
+                lv_area_get_width(&rect) == HomeWidth && lv_area_get_height(&rect) == HomeGridHeight &&
+                rect.x1 <= area->x1 && rect.x2 >= area->x2 && rect.y1 <= area->y1 && rect.y2 >= area->y2)
+            lv_event_stop_processing(event);
+        return;
+    }
+    int needed = area->x1;
+    for (const auto &page : launcher->_mix_objs) {
+        auto *wrapper = page.page_main_obj.get();
+        lv_area_t rect;
+        lv_obj_get_coords(wrapper, &rect);
+        if (rect.x2 < needed) continue;
+        if (rect.x1 > needed || rect.y1 > area->y1 || rect.y2 < area->y2 ||
+                lv_area_get_width(&rect) != HomeWidth || lv_area_get_height(&rect) != HomeGridHeight ||
+                !opaqueGridTile(wrapper)) return;
+        auto *paint = wrapper;
+        const auto *image = lv_obj_get_style_bg_image_src(wrapper, LV_PART_MAIN);
+        if (image) {
+            const auto &cache = launcher->_cached_pages;
+            if (std::none_of(cache.begin(), cache.end(), [=](const auto &entry) {
+                    return entry->wrapper == wrapper && image == &entry->buffer;
+                })) return;
+        } else {
+            paint = page.page_obj.get();
+            lv_area_t inner;
+            lv_obj_get_coords(paint, &inner);
+            if (inner.x1 != rect.x1 || inner.x2 != rect.x2 || inner.y1 != rect.y1 || inner.y2 != rect.y2 ||
+                    !opaqueGridTile(paint) || lv_obj_get_style_bg_image_src(paint, LV_PART_MAIN) != &auroraGrid)
+                return;
+        }
+        if (lv_obj_get_style_bg_image_opa(paint, LV_PART_MAIN) != LV_OPA_COVER) return;
+        needed = rect.x2 + 1;
+        if (needed > area->x2) {
+            // COVER_CHECK starts with COVER. Only skip this widget's default
+            // check; the normal draw code, clipping and system layers remain.
+            lv_event_stop_processing(event);
+            return;
+        }
+    }
+}
+
+bool AppLauncher::hasOnlyGridListener(lv_obj_t *table)
+{
+    const auto count = lv_obj_get_event_count(table);
+    return !count || (count == 1 && lv_event_dsc_get_cb(lv_obj_get_event_dsc(table, 0)) == checkGridCover);
 }
 
 AppLauncher::AppLauncher(base::Context &core, const AppLauncherData &data):
@@ -119,6 +243,7 @@ bool AppLauncher::begin(lv_obj_t *parent)
     lv_obj_add_style(indicator_obj.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
     lv_obj_set_flex_flow(indicator_obj.get(), LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(indicator_obj.get(), LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_event_cb(indicator_obj.get(), drawPageMarker, LV_EVENT_DRAW_POST, this);
     // Event
     ESP_UTILS_CHECK_FALSE_RETURN(_system_context.registerDateUpdateEventCallback(onDataUpdateEventCallback, this), false,
                                  "Register data update event callback failed");
@@ -129,6 +254,19 @@ bool AppLauncher::begin(lv_obj_t *parent)
     _indicator_obj = indicator_obj;
     _mix_objs = mix_objs;
 
+    if (usesAurora(_data)) {
+        // This non-interactive strip belongs to the desktop screen, below
+        // the global status layer. The launcher's own hit box still starts
+        // at y=48, so notification and control centre gestures are unchanged.
+        _wallpaper_top = ESP_BROOKESIA_LV_OBJ(obj, parent);
+        ESP_UTILS_CHECK_NULL_GOTO(_wallpaper_top, err, "Create wallpaper top failed");
+        auto *top = _wallpaper_top.get();
+        lv_obj_remove_style_all(top);
+        lv_obj_remove_flag(top, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(top, HomeWidth, 48 + HomeTop);
+        lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_add_event_cb(top, drawWallpaperTop, LV_EVENT_DRAW_MAIN, this);
+    }
     /* Update */
     ESP_UTILS_CHECK_FALSE_GOTO(updateByNewData(), err, "Update failed");
 
@@ -138,6 +276,8 @@ bool AppLauncher::begin(lv_obj_t *parent)
 
     if (hasSwipePreview()) {
         auto *display = lv_obj_get_display(table_obj.get());
+        lv_obj_add_event_cb(table_obj.get(), checkGridCover,
+                            static_cast<lv_event_code_t>(LV_EVENT_COVER_CHECK | LV_EVENT_PREPROCESS), this);
         const auto count = lv_display_get_event_count(display);
         lv_display_add_event_cb(display, onDisplayRefreshStart, LV_EVENT_REFR_START, this);
         _swipe_refresh_hook = lv_display_get_event_count(display) > count;
@@ -174,6 +314,12 @@ bool AppLauncher::del(void)
     }
     _swipe_pending_x = -1;
     logSwipeRefresh();
+    if (_restore_parent_clip) {
+        if (auto *parent = lv_obj_get_parent(_main_obj.get()))
+            lv_obj_set_style_clip_corner(parent, true, LV_PART_MAIN);
+        _restore_parent_clip = false;
+    }
+    _wallpaper_top.reset();
     _main_obj.reset();
     _table_obj.reset();
     _indicator_obj.reset();
@@ -364,6 +510,7 @@ bool AppLauncher::collectSwipeBands(const lv_area_t &viewport, lv_area_t (&bands
 {
     auto *table = _table_obj.get();
     auto *display = lv_obj_get_display(table);
+    const bool stationary = fixedWallpaper(_data);
     const int width = lv_area_get_width(&viewport);
     const int height = lv_area_get_height(&viewport);
     if (!display || !lv_obj_is_visible(table) || !lv_display_is_invalidation_enabled(display) ||
@@ -372,19 +519,31 @@ bool AppLauncher::collectSwipeBands(const lv_area_t &viewport, lv_area_t (&bands
             viewport.x1 < 0 || viewport.y1 < 0 || viewport.x2 >= lv_display_get_horizontal_resolution(display) ||
             viewport.y2 >= lv_display_get_vertical_resolution(display) ||
             (viewport.x1 & 1) || (viewport.y1 & 1) || !(viewport.x2 & 1) || !(viewport.y2 & 1) ||
-            lv_obj_get_scrollbar_mode(table) != LV_SCROLLBAR_MODE_OFF || lv_obj_get_event_count(table) != 0 ||
+            lv_obj_get_scrollbar_mode(table) != LV_SCROLLBAR_MODE_OFF || !hasOnlyGridListener(table) ||
             lv_obj_has_flag_any(table, LV_OBJ_FLAG_EVENT_BUBBLE | LV_OBJ_FLAG_OVERFLOW_VISIBLE) ||
-            !isTransparentSwipeContainer(table) ||
+            !isPlainSwipeContainer(table, stationary ? &auroraGrid : nullptr) ||
             lv_obj_get_child_count(table) != _mix_objs.size()) return false;
 
     for (auto *obj = lv_obj_get_parent(table); obj; obj = lv_obj_get_parent(obj)) {
         if (!hasPlainSwipeGeometry(obj)) return false;
     }
+    const bool aurora = usesAurora(_data);
+    if (aurora && !stationary) {
+        // The generator guarantees 24 constant-color rows at either edge.
+        // Union that changing background with the actual icon bounds below.
+        bands[count++] = {viewport.x1, viewport.y1 + 24, viewport.x2, viewport.y2 - 24};
+    }
     size_t icons = 0;
     for (const auto &page : _mix_objs) {
         auto *wrapper = page.page_main_obj.get();
         auto *content = page.page_obj.get();
-        if (!isTransparentSwipeContainer(wrapper) || !isTransparentSwipeContainer(content) ||
+        // Some pages can already be cached while the remaining snapshots
+        // are deferred or PSRAM is too low. They have identical row bounds.
+        const auto *cached = lv_obj_get_style_bg_image_src(wrapper, LV_PART_MAIN);
+        if (cached && (stationary || !aurora || std::none_of(_cached_pages.begin(), _cached_pages.end(),
+                [=](const auto &p) { return p->wrapper == wrapper && cached == &p->buffer; }))) return false;
+        if (!isPlainSwipeContainer(wrapper, static_cast<const lv_image_dsc_t *>(cached)) ||
+                !isPlainSwipeContainer(content, aurora && !stationary ? &auroraGrid : nullptr) ||
                 lv_obj_get_parent(wrapper) != table || lv_obj_get_parent(content) != wrapper ||
                 lv_obj_get_child_count(wrapper) != 1 || lv_obj_get_child_count(content) != page.page_icon_count) return false;
         icons += page.page_icon_count;
@@ -399,7 +558,7 @@ bool AppLauncher::collectSwipeBands(const lv_area_t &viewport, lv_area_t (&bands
         auto *frame = icon->_icon_main_obj.get();
         auto *image = icon->_icon_image_obj.get();
         auto *label = icon->_name_label.get();
-        if (!isTransparentSwipeContainer(cell) || !isTransparentSwipeContainer(frame) ||
+        if (!isPlainSwipeContainer(cell) || !isPlainSwipeContainer(frame) ||
                 lv_obj_get_parent(cell) != _mix_objs[mix.current_page_index].page_obj.get() ||
                 lv_obj_get_parent(frame) != cell || lv_obj_get_child_count(cell) != 2 || lv_obj_get_child_count(frame) != 1 ||
                 !hasPlainSwipeGeometry(image) || !hasPlainSwipeGeometry(label) ||
@@ -451,6 +610,7 @@ void AppLauncher::setSwipeScrollX(int x)
     if (!table || lv_obj_get_scroll_x(table) == x) return;
     if (!_data.flags.enable_swipe_band_refresh) {
         lv_obj_scroll_to_x(table, x, LV_ANIM_OFF);
+        updatePageMarker(lv_obj_get_scroll_x(table));
         return;
     }
 
@@ -462,9 +622,11 @@ void AppLauncher::setSwipeScrollX(int x)
     size_t count = 0;
     auto *display = lv_obj_get_display(table);
     bool sparse = false;
-    if (!_cached_pages.empty() && _cached_pages.size() == _mix_objs.size()) {
+    const bool stationary = fixedWallpaper(_data);
+    if ((stationary && _cached_band_count) ||
+            (!_cached_pages.empty() && _cached_pages.size() == _mix_objs.size())) {
         count = _cached_band_count;
-        sparse = count && lv_display_is_invalidation_enabled(display) && lv_obj_get_event_count(table) == 0 &&
+        sparse = count && lv_display_is_invalidation_enabled(display) && hasOnlyGridListener(table) &&
                  lv_display_get_rotation(display) == LV_DISPLAY_ROTATION_0 &&
                  lv_area_get_height(&viewport) == _data.table.size.height &&
                  lv_area_get_width(&viewport) == _data.table.size.width;
@@ -476,6 +638,13 @@ void AppLauncher::setSwipeScrollX(int x)
         }
     } else {
         sparse = collectSwipeBands(viewport, bands, count);
+        if (sparse && stationary) {
+            // Geometry changes, app registration and leaving the desktop all
+            // call resetPageCache(). Cache just the row bounds in between.
+            for (size_t i = 0; i < count; ++i)
+                _cached_bands[i] = {0, bands[i].y1 - viewport.y1, HomeWidth - 1, bands[i].y2 - viewport.y1};
+            _cached_band_count = count;
+        }
     }
     const int start = lv_obj_get_scroll_x(table);
     if (sparse) lv_display_enable_invalidation(display, false);
@@ -483,6 +652,7 @@ void AppLauncher::setSwipeScrollX(int x)
     if (sparse) lv_display_enable_invalidation(display, true);
     const int end = lv_obj_get_scroll_x(table);
     if (end == start) return;
+    updatePageMarker(end);
 
     const uint32_t viewport_pixels = lv_area_get_size(&viewport);
     _swipe_refresh.viewport_pixels += viewport_pixels;
@@ -530,15 +700,34 @@ void AppLauncher::previewSwipe(int displacement)
         // A new drag can grab a page while it is still settling.
         if (lv_anim_delete(this, onSwipeSettleFrame)) {
             _table_current_page_index = std::clamp((current_x + width / 2) / width, 0, last_page);
-            updateActiveSpot();
+            if (!usesAurora(_data)) updateActiveSpot();
         }
         _swipe_start_x = current_x;
         _swipe_draw_tick = lv_tick_get() - SWIPE_FRAME_MS;
+        _swipe_sample_tick = lv_tick_get();
+        _swipe_velocity = 0;
+        _swipe_sample_x = _swipe_start_x - displacement;
     }
 
     const int first_x = std::max(_table_current_page_index - 1, 0) * width;
     const int last_x = std::min(_table_current_page_index + 1, last_page) * width;
     const int next_x = std::clamp(_swipe_start_x - displacement, first_x, last_x);
+    const uint32_t elapsed = lv_tick_elaps(_swipe_sample_tick);
+    // The release sample often repeats the last contact point. Keep the
+    // measured speed for one input interval, but discard it after a hold.
+    const int delta = next_x - _swipe_sample_x;
+    if (elapsed >= 5 && (delta != 0 || elapsed >= 32)) {
+        // Estimate velocity from touch samples, independent of the LCD cadence.
+        // A held finger or a long pause should release without stale momentum.
+        const int velocity = elapsed > 72 ? 0 : std::clamp(delta * 1000 / int(elapsed), -4500, 4500);
+        // Reversals must not inherit the preceding flick's momentum.
+        if (!velocity || !_swipe_velocity || (velocity > 0) != (_swipe_velocity > 0))
+            _swipe_velocity = velocity;
+        else
+            _swipe_velocity = (_swipe_velocity + velocity) / 2;
+        _swipe_sample_tick = lv_tick_get();
+        _swipe_sample_x = next_x;
+    }
     const bool refresh_requested = _swipe_pending_x >= 0;
     _swipe_pending_x = next_x == current_x ? -1 : next_x;
     if (_swipe_pending_x < 0) return;
@@ -580,11 +769,27 @@ bool AppLauncher::finishSwipe(int page_step)
         lv_anim_init(&animation);
         lv_anim_set_var(&animation, this);
         lv_anim_set_values(&animation, start, target);
-        lv_anim_set_duration(&animation, std::clamp(100 + LV_ABS(target - start) / 3, 130, 260));
+        const int distance = LV_ABS(target - start);
+        const int speed = std::max(0, (target > start) ? _swipe_velocity : -_swipe_velocity);
+        // A nearly complete drag should not spend an extra quarter second
+        // traversing its last few pixels. Keep long flicks legible.
+        const int duration = std::clamp(92 + distance * 2 / 5 - speed / 52, 76, 242);
+        lv_anim_set_duration(&animation, duration);
         lv_anim_set_exec_cb(&animation, onSwipeSettleFrame);
         lv_anim_set_completed_cb(&animation, onSwipeSettleComplete);
         if (_data.flags.enable_fast_swipe) {
-            lv_anim_set_path_cb(&animation, lv_anim_path_ease_out);
+            // Match a flick's initial speed and settle with zero velocity.
+            // A bounded Hermite slope keeps every sample inside this page pair.
+            _settle_slope = std::clamp(speed * duration * 1024 / (distance * 1000), 900, 2950);
+            lv_anim_set_path_cb(&animation, [](const lv_anim_t *a) -> int32_t {
+                if (a->act_time >= a->duration) return a->end_value;
+                if (a->act_time <= 0) return a->start_value;
+                const int slope = static_cast<AppLauncher *>(a->var)->_settle_slope;
+                const int t = a->act_time * 1024 / a->duration;
+                const int v = 1024 - t;
+                const int progress = (t * (t * (1024 + 2 * v) + (slope * v / 1024) * v) + 524288) >> 20;
+                return a->start_value + (a->end_value - a->start_value) * progress / 1024;
+            });
         } else {
             lv_anim_set_path_cb(&animation, [](const lv_anim_t *a) {
                 if (a->act_time >= a->duration) return a->end_value;
@@ -602,7 +807,9 @@ bool AppLauncher::finishSwipe(int page_step)
     }
     if (next != _table_current_page_index) {
         _table_current_page_index = next;
-        if (!updateActiveSpot()) return false;
+        // Aurora's moving marker follows the actual scroll position already.
+        // Updating all spots here would dirty the entire 480 x 96 footer.
+        if (!usesAurora(_data) && !updateActiveSpot()) return false;
         ESP_UTILS_LOGI("Desktop page %d/%d", next + 1, static_cast<int>(_mix_objs.size()));
     }
     return true;
@@ -650,6 +857,9 @@ void AppLauncher::resetPageCache()
     _cached_pages.clear();
     _cached_band_count = 0;
     _next_cache_page = 0;
+    // An RGB565 page snapshot would bake the photo into moving icons.
+    // Render their native RGB565A8 sprites over the fixed image instead.
+    if (fixedWallpaper(_data)) return;
     if (_cache_visible && _data.flags.enable_page_cache && _table_obj) {
         _cache_timer = lv_timer_create([](lv_timer_t *timer) {
             auto *launcher = static_cast<AppLauncher *>(lv_timer_get_user_data(timer));
@@ -667,7 +877,23 @@ void AppLauncher::cacheNextPage()
         _cache_timer = nullptr;
         return;
     }
-    const auto &page = _mix_objs[_next_cache_page++];
+    // On return from an app, cache the visible page first, then its nearest
+    // neighbours. A low-memory desktop still accelerates the next gesture.
+    size_t chosen = _mix_objs.size();
+    int best = std::numeric_limits<int>::max();
+    for (size_t i = 0; i < _mix_objs.size(); ++i) {
+        const int distance = std::abs(static_cast<int>(i) - _table_current_page_index);
+        if (distance >= best) continue;
+        auto *candidate = _mix_objs[i].page_main_obj.get();
+        if (std::any_of(_cached_pages.begin(), _cached_pages.end(),
+                        [=](const auto &entry) { return entry->wrapper == candidate; })) continue;
+        best = distance;
+        chosen = i;
+    }
+    ++_next_cache_page;
+    if (chosen == _mix_objs.size()) return;
+    const auto &page = _mix_objs[chosen];
+    const bool aurora = usesAurora(_data);
     auto *wrapper = page.page_main_obj.get();
     auto *content = page.page_obj.get();
     lv_obj_update_layout(content);
@@ -675,8 +901,8 @@ void AppLauncher::cacheNextPage()
     lv_obj_get_coords(content, &inner);
     lv_obj_get_coords(wrapper, &outer);
     if (inner.x1 != outer.x1 || inner.y1 != outer.y1 || inner.x2 != outer.x2 || inner.y2 != outer.y2 ||
-            !isTransparentSwipeContainer(content) ||
-            !isTransparentSwipeContainer(wrapper)) return;
+            !isPlainSwipeContainer(content, aurora ? &auroraGrid : nullptr) ||
+            !isPlainSwipeContainer(wrapper)) return;
     const int width = lv_area_get_width(&inner), height = lv_area_get_height(&inner);
     if (width != _data.table.size.width || height != _data.table.size.height || width <= 0 || height <= 0) return;
 
@@ -692,13 +918,17 @@ void AppLauncher::cacheNextPage()
         heap_caps_free(pixels);
         return;
     }
-    // Snapshot the same objects and font onto the actual solid desktop color.
-    // The page background later draws those pixels; the original children still receive touches.
-    lv_obj_set_style_bg_color(content, lv_color_hex(bg.color.color), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(content, LV_OPA_COVER, LV_PART_MAIN);
+    // The wallpaper already covers the entire page. Legacy pages need a solid
+    // backing before snapshotting. In either case the original objects keep hit testing.
+    if (!aurora) {
+        lv_obj_set_style_bg_color(content, lv_color_hex(bg.color.color), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(content, LV_OPA_COVER, LV_PART_MAIN);
+    }
     const auto result = lv_snapshot_take_to_draw_buf(content, LV_COLOR_FORMAT_RGB565, &entry->buffer);
-    lv_obj_remove_local_style_prop(content, LV_STYLE_BG_OPA, LV_PART_MAIN);
-    lv_obj_remove_local_style_prop(content, LV_STYLE_BG_COLOR, LV_PART_MAIN);
+    if (!aurora) {
+        lv_obj_remove_local_style_prop(content, LV_STYLE_BG_OPA, LV_PART_MAIN);
+        lv_obj_remove_local_style_prop(content, LV_STYLE_BG_COLOR, LV_PART_MAIN);
+    }
     if (result != LV_RESULT_OK) {
         heap_caps_free(pixels);
         return;
@@ -784,6 +1014,11 @@ bool AppLauncher::calibrateData(const gui::StyleSize &screen_size, const base::D
     ESP_UTILS_CHECK_FALSE_RETURN(data.table.default_num > 0, false, "Invalid table default number");
     ESP_UTILS_CHECK_FALSE_RETURN(display.calibrateCoreObjectSize(*parent_size, data.table.size), false,
                                  "Invalid table size");
+    if (usesAurora(data)) {
+        data.table.size = gui::StyleSize::RECT(HomeWidth, HomeGridHeight);
+        data.icon.main.layout_row_pad = 3;
+        data.icon.image.default_size = gui::StyleSize::SQUARE(96);
+    }
 
     /* Spot */
     parent_size = &data.main.size;
@@ -894,6 +1129,16 @@ bool AppLauncher::updateMixByNewData(uint8_t index, vector<MixObject> &mix_objs)
     lv_obj_set_style_pad_hor(page_obj.get(), _table_page_pad_column, 0);
     lv_obj_set_size(page_obj.get(), _data.table.size.width, _data.table.size.height);
     // Indicator
+    if (usesAurora(_data)) {
+        if (fixedWallpaper(_data))
+            lv_obj_remove_local_style_prop(page_obj.get(), LV_STYLE_BG_IMAGE_SRC, LV_PART_MAIN);
+        else
+            lv_obj_set_style_bg_image_src(page_obj.get(), &auroraGrid, LV_PART_MAIN);
+        lv_obj_add_flag(spot_obj.get(), LV_OBJ_FLAG_HIDDEN);
+        return true;
+    }
+    lv_obj_remove_local_style_prop(page_obj.get(), LV_STYLE_BG_IMAGE_SRC, LV_PART_MAIN);
+    lv_obj_clear_flag(spot_obj.get(), LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_size(spot_obj.get(), _data.indicator.spot_inactive_size.width, _data.indicator.spot_inactive_size.height);
     lv_obj_set_style_bg_color(spot_obj.get(), lv_color_hex(_data.indicator.spot_active_background_color.color),
                               ESP_BROOKESIA_APP_LAUNCHER_SPOT_ACTIVE_STATE);
@@ -939,11 +1184,92 @@ bool AppLauncher::checkTableFull(uint8_t page_index) const
     return (_mix_objs[page_index].page_icon_count >= _table_page_icon_count_max);
 }
 
+void AppLauncher::updatePageMarker(int scroll_x)
+{
+    if (!usesAurora(_data) || !_indicator_obj || _mix_objs.empty()) return;
+    const int offset = (scroll_x * MarkerPitch + HomeWidth / 2) / HomeWidth;
+    if (_marker_offset == offset) return;
+    const int previous = _marker_offset;
+    _marker_offset = offset;
+    // Only the thumb moves. Keep the much wider footer out of the dirty areas.
+    lv_area_t area;
+    lv_obj_get_coords(_indicator_obj.get(), &area);
+    const int first = area.x1 + HomeWidth / 2 - (int(_mix_objs.size()) - 1) * MarkerPitch / 2;
+    area.x1 = (first + std::min(previous, offset) - 10) & ~7;
+    area.x2 = (first + std::max(previous, offset) + 9) | 7;
+    area.y1 += MarkerCenterY - 4;
+    area.y2 = area.y1 + 7;
+    lv_obj_invalidate_area(_indicator_obj.get(), &area);
+}
+
+void AppLauncher::drawWallpaperTop(lv_event_t *event)
+{
+    auto *launcher = static_cast<AppLauncher *>(lv_event_get_user_data(event));
+    if (!launcher->_wallpaper_top || !launcher->_table_obj) return;
+    static const lv_image_dsc_t header = [] {
+        auto d = auroraImage(0, 48 + HomeTop);
+        d.data = reinterpret_cast<const uint8_t *>(hosino_home_wallpaper_pixels());
+        return d;
+    }();
+    lv_area_t bounds;
+    lv_obj_get_coords(launcher->_wallpaper_top.get(), &bounds);
+    auto *layer = lv_event_get_layer(event);
+    lv_draw_image_dsc_t image;
+    lv_draw_image_dsc_init(&image);
+    image.src = &header;
+    lv_draw_image(layer, &image, &bounds);
+    // Fade to the unmodified grid before row 64.
+    lv_draw_rect_dsc_t shade;
+    lv_draw_rect_dsc_init(&shade);
+    shade.bg_color = lv_color_hex(0x050917);
+    shade.bg_grad.dir = LV_GRAD_DIR_VER;
+    shade.bg_grad.stops_count = 2;
+    shade.bg_grad.stops[0].color = shade.bg_grad.stops[1].color = shade.bg_color;
+    shade.bg_grad.stops[0].frac = 128;
+    shade.bg_grad.stops[0].opa = 132;
+    shade.bg_grad.stops[1].frac = 255;
+    shade.bg_grad.stops[1].opa = 0;
+    lv_draw_rect(layer, &shade, &bounds);
+}
+
+void AppLauncher::drawPageMarker(lv_event_t *event)
+{
+    auto *launcher = static_cast<AppLauncher *>(lv_event_get_user_data(event));
+    if (!usesAurora(launcher->_data)) return;
+    lv_area_t bounds;
+    lv_obj_get_coords(launcher->_indicator_obj.get(), &bounds);
+    auto *layer = lv_event_get_layer(event);
+    if (launcher->_mix_objs.size() < 2) return;
+    const int middle = bounds.x1 + HomeWidth / 2;
+    const int y = bounds.y1 + MarkerCenterY;
+    const int count = int(launcher->_mix_objs.size());
+    const int first = middle - (count - 1) * MarkerPitch / 2;
+    lv_draw_rect_dsc_t paint;
+    lv_draw_rect_dsc_init(&paint);
+    paint.radius = LV_RADIUS_CIRCLE;
+    auto capsule = [&](int cx, int width, int height, uint32_t color, lv_opa_t opacity) {
+        lv_area_t area{cx - width / 2, y - height / 2, cx + width / 2 - 1, y + height / 2 - 1};
+        paint.bg_color = lv_color_hex(color);
+        paint.bg_opa = opacity;
+        lv_draw_rect(layer, &paint, &area);
+    };
+    capsule(middle, (count - 1) * MarkerPitch + 40, 28, 0x070E25, LV_OPA_50);
+    for (int i = 0; i < count; ++i) {
+        capsule(first + i * MarkerPitch, 6, 6, 0xE0E9FF, LV_OPA_50);
+    }
+    capsule(first + launcher->_marker_offset, 18, 8, 0xFFFFFF, LV_OPA_COVER);
+}
+
 bool AppLauncher::updateActiveSpot(void)
 {
     ESP_UTILS_LOGD("Update active spot");
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
 
+    if (usesAurora(_data)) {
+        updatePageMarker(lv_obj_get_scroll_x(_table_obj.get()));
+        lv_obj_invalidate(_indicator_obj.get());
+        return true;
+    }
     for (size_t i = 0; i < _mix_objs.size(); i++) {
         if ((int)i == _table_current_page_index) {
             lv_obj_add_state(_mix_objs[i].spot_obj.get(), ESP_BROOKESIA_APP_LAUNCHER_SPOT_ACTIVE_STATE);
@@ -1039,15 +1365,46 @@ bool AppLauncher::updateByNewData(void)
     }
 
     /* Update object style */
+    // An always-on clip-corner flag blocks LVGL's opaque cover search
+    // before reaching the table, even with a zero radius. Keep real rounded
+    // clipping and every non-desktop layer unmodified.
+    auto *parent = lv_obj_get_parent(_main_obj.get());
+    if (parent && usesAurora(_data) && lv_obj_get_style_radius(parent, LV_PART_MAIN) == 0) {
+        if (lv_obj_get_style_clip_corner(parent, LV_PART_MAIN)) {
+            lv_obj_set_style_clip_corner(parent, false, LV_PART_MAIN);
+            _restore_parent_clip = true;
+        }
+    } else if (_restore_parent_clip && parent) {
+        lv_obj_set_style_clip_corner(parent, true, LV_PART_MAIN);
+        _restore_parent_clip = false;
+    }
+
     // Main
     lv_obj_set_size(_main_obj.get(), _data.main.size.width, _data.main.size.height);
     lv_obj_align(_main_obj.get(), LV_ALIGN_TOP_MID, 0, _data.main.y_start);
     // Table
     lv_obj_set_size(_table_obj.get(), _data.table.size.width, _data.table.size.height);
     // Indicator
-    lv_obj_set_size(_indicator_obj.get(), _data.indicator.main_size.width, _data.indicator.main_size.height);
-    lv_obj_set_style_pad_column(_indicator_obj.get(), _data.indicator.main_layout_column_pad, 0);
-    lv_obj_align(_indicator_obj.get(), LV_ALIGN_BOTTOM_MID, 0, -_data.indicator.main_layout_bottom_offset);
+    if (usesAurora(_data)) {
+        lv_obj_set_style_bg_color(_main_obj.get(), lv_color_hex(0x0A1127), 0);
+        lv_obj_set_style_bg_opa(_main_obj.get(), LV_OPA_COVER, 0);
+        lv_obj_align(_table_obj.get(), LV_ALIGN_TOP_MID, 0, HomeTop);
+        lv_obj_set_size(_indicator_obj.get(), HomeWidth, HomeFooterHeight);
+        lv_obj_align(_indicator_obj.get(), LV_ALIGN_BOTTOM_MID, 0, 0);
+        if (fixedWallpaper(_data))
+            lv_obj_set_style_bg_image_src(_table_obj.get(), &auroraGrid, LV_PART_MAIN);
+        lv_obj_set_style_bg_image_src(_indicator_obj.get(), &auroraFooter, 0);
+        lv_obj_clear_flag(_indicator_obj.get(), LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    } else {
+        lv_obj_remove_local_style_prop(_main_obj.get(), LV_STYLE_BG_COLOR, 0);
+        lv_obj_remove_local_style_prop(_main_obj.get(), LV_STYLE_BG_OPA, 0);
+        lv_obj_remove_local_style_prop(_table_obj.get(), LV_STYLE_BG_IMAGE_SRC, LV_PART_MAIN);
+        lv_obj_remove_local_style_prop(_indicator_obj.get(), LV_STYLE_BG_IMAGE_SRC, 0);
+        lv_obj_align(_table_obj.get(), LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_set_size(_indicator_obj.get(), _data.indicator.main_size.width, _data.indicator.main_size.height);
+        lv_obj_set_style_pad_column(_indicator_obj.get(), _data.indicator.main_layout_column_pad, 0);
+        lv_obj_align(_indicator_obj.get(), LV_ALIGN_BOTTOM_MID, 0, -_data.indicator.main_layout_bottom_offset);
+    }
     // Mix
     for (size_t i = 0; i < _mix_objs.size(); i++) {
         ESP_UTILS_CHECK_FALSE_RETURN(updateMixByNewData(i, _mix_objs), false, "Update mix object(%d) style failed",

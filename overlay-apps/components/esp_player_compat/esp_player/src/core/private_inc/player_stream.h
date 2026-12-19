@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <string.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
@@ -209,6 +211,16 @@ typedef struct esp_player_stream {
     esp_player_state_t         main_state;    /*!< High-level player state */
     esp_player_error_source_t  error_source;  /*!< Sticky error source; cleared on leave ERROR / prepare */
 } esp_player_stream_t;
+
+/* Only the short-video feed opts into expedited cancellation. Hosted Bili,
+ * drama and arbitrary HTTP sources retain the standard IO policy. */
+static inline bool player_is_douyin_feed(const esp_player_stream_t *stream)
+{
+    const char *base = stream->hosino_http_base_url;
+    if (!stream->hosino_managed_mjpeg_http || !base || strncmp(base, "https://", 8) != 0) return false;
+    const char *path = strchr(base + 8, '/');
+    return path && path > base + 8 && strcmp(path, "/douyin") == 0;
+}
 
 /** @brief  Signature of the pipeline factory accepted by `player_create_pipeline_if_expected`. */
 typedef esp_player_err_t (*player_pipeline_factory_t)(esp_player_stream_t *stream, bool is_audio);

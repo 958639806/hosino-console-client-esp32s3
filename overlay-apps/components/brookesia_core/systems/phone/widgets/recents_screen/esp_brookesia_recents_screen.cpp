@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <array>
 #include <cmath>
 #include <cstring>
 #include "esp_brookesia_systems_internal.h"
@@ -12,12 +13,90 @@
 #include "phone/private/esp_brookesia_phone_utils.hpp"
 #include "esp_brookesia_recents_screen.hpp"
 
-#define MEMORY_LABEL_TEXT_FORMAT        "内部可用 %d KB  |  外部可用 %d.%d MB"
+#define MEMORY_LABEL_TEXT_FORMAT        "内部可用 %d KiB    外部可用 %d.%d MiB"
 
 using namespace std;
 using namespace esp_brookesia::gui;
 
 namespace esp_brookesia::systems::phone {
+
+namespace {
+// Bake the antialiased clear button at compile time. The mask, a subtle
+// glass rim and the white cross live in read-only flash and use LVGL's
+// existing image-scale feedback, hit target and press-cancel semantics.
+constexpr int buttonSide = 56;
+constexpr auto clearPixels()
+{
+    std::array<uint8_t, buttonSide * buttonSide * 3> pixels{};
+    for (int y = 0; y < buttonSide; ++y) {
+        for (int x = 0; x < buttonSide; ++x) {
+            const int dx = 2 * x + 1 - buttonSide, dy = 2 * y + 1 - buttonSide;
+            const int d = dx * dx + dy * dy;
+            const int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+            const int dif = ax > ay ? ax - ay : ay - ax;
+            const int tipX = ax - 17, tipY = ay - 17;
+            const int toEdge = ax + ay <= 34 ? dif * dif : 2 * (tipX * tipX + tipY * tipY);
+            const int i = y * buttonSide + x;
+            const uint16_t color = toEdge <= 16 ? 0xffff : toEdge <= 32 ? 0xb61e :
+                                   d >= 54 * 54 ? 0x9d1b : y < 22 ? 0x530f : 0x428e;
+            pixels[2 * i] = static_cast<uint8_t>(color);
+            pixels[2 * i + 1] = color >> 8;
+            pixels[2 * buttonSide * buttonSide + i] = d > 56 * 56 ? 0 :
+                d >= 54 * 54 ? static_cast<uint8_t>((56 * 56 - d) * 142 / 220) :
+                toEdge <= 32 ? 255 : 198;
+        }
+    }
+    return pixels;
+}
+alignas(4) constexpr auto buttonPixels = clearPixels();
+constexpr auto clearImage = [] {
+    lv_image_dsc_t icon{};
+    icon.header.magic = LV_IMAGE_HEADER_MAGIC;
+    icon.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    icon.header.w = icon.header.h = buttonSide;
+    icon.header.stride = 2 * buttonSide;
+    icon.data_size = buttonPixels.size();
+    icon.data = buttonPixels.data();
+    return icon;
+}();
+
+void cardEntry(void *target, int32_t offset)
+{
+    lv_obj_set_style_translate_y(static_cast<lv_obj_t *>(target), offset, 0);
+}
+void drawEmptyState(lv_event_t *event)
+{
+    auto *screen = static_cast<RecentsScreen *>(lv_event_get_user_data(event));
+    if (screen->getSnapshotCount() != 0) return;
+    auto *table = static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+    lv_area_t area;
+    lv_obj_get_coords(table, &area);
+    const int x = (area.x1 + area.x2) / 2, y = (area.y1 + area.y2) / 2;
+    auto *layer = lv_event_get_layer(event);
+    lv_draw_rect_dsc_t card;
+    lv_draw_rect_dsc_init(&card);
+    card.radius = 14;
+    card.bg_color = lv_color_hex(0x2b3b64);
+    card.border_width = 2;
+    card.border_color = lv_color_hex(0x92abef);
+    card.bg_opa = LV_OPA_COVER;
+    lv_area_t base{x - 37, y - 57, x + 23, y + 3};
+    lv_draw_rect(layer, &card, &base);
+    card.bg_color = lv_color_hex(0x43598e);
+    card.border_color = lv_color_hex(0xb1ccff);
+    lv_area_move(&base, 14, 14);
+    lv_draw_rect(layer, &card, &base);
+    lv_draw_label_dsc_t label;
+    lv_draw_label_dsc_init(&label);
+    label.text = "暂无最近任务";
+    label.font = lv_obj_get_style_text_font(table, LV_PART_MAIN);
+    label.color = lv_color_hex(0xced8fa);
+    label.align = LV_TEXT_ALIGN_CENTER;
+    area.y1 = y + 39;
+    area.y2 = area.y1 + label.font->line_height + 3;
+    lv_draw_label(layer, &label, &area);
+}
+} // namespace
 
 RecentsScreen::RecentsScreen(base::Context &core, const RecentsScreen::Data &data)
     : _system_context(core)
@@ -54,7 +133,7 @@ bool RecentsScreen::begin(lv_obj_t *parent)
     if (_data.flags.enable_memory) {
         ESP_UTILS_LOGD("Enable memory label");
         memory_obj = ESP_BROOKESIA_LV_OBJ(obj, main_obj.get());
-        ESP_UTILS_CHECK_NULL_RETURN(main_obj, false, "Create main object failed");
+        ESP_UTILS_CHECK_NULL_RETURN(memory_obj, false, "Create memory object failed");
         memory_label = ESP_BROOKESIA_LV_OBJ(label, memory_obj.get());
         ESP_UTILS_CHECK_NULL_RETURN(memory_label, false, "Create memory label failed");
     }
@@ -73,11 +152,16 @@ bool RecentsScreen::begin(lv_obj_t *parent)
     lv_obj_set_flex_flow(main_obj.get(), LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(main_obj.get(), LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_clear_flag(main_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_grad_color(main_obj.get(), lv_color_hex(0x252746), 0);
+    lv_obj_set_style_bg_grad_dir(main_obj.get(), LV_GRAD_DIR_VER, 0);
     // Memory
     if (_data.flags.enable_memory) {
         // Object
         lv_obj_add_style(memory_obj.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
         lv_obj_clear_flag(memory_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_color(memory_obj.get(), lv_color_hex(0x768bbe), 0);
+        lv_obj_set_style_bg_opa(memory_obj.get(), 37, 0);
+        lv_obj_set_style_radius(memory_obj.get(), LV_RADIUS_CIRCLE, 0);
         // Label
         lv_obj_add_style(memory_label.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
         lv_obj_clear_flag(memory_label.get(), LV_OBJ_FLAG_SCROLLABLE);
@@ -88,11 +172,14 @@ bool RecentsScreen::begin(lv_obj_t *parent)
     lv_obj_set_flex_align(snapshot_table.get(), LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollbar_mode(snapshot_table.get(), LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_scroll_snap_x(snapshot_table.get(), LV_SCROLL_SNAP_CENTER);
+    lv_obj_set_scroll_dir(snapshot_table.get(), LV_DIR_HOR);
+    lv_obj_set_style_anim_duration(snapshot_table.get(), 200, 0);
+    lv_obj_add_event_cb(snapshot_table.get(), drawEmptyState, LV_EVENT_DRAW_MAIN, this);
     lv_obj_clear_flag(snapshot_table.get(), LV_OBJ_FLAG_SCROLLABLE);
     // Trash
     lv_obj_add_style(trash_obj.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
     lv_obj_clear_flag(trash_obj.get(), LV_OBJ_FLAG_SCROLLABLE);
-    // Transh icon
+    // Clear icon
     lv_obj_center(trash_icon.get());
     lv_obj_add_style(trash_icon.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
     // lv_obj_set_size(trash_icon.get(), LV_SIZE_CONTENT, LV_SIZE_CONTENT);
@@ -161,8 +248,19 @@ bool RecentsScreen::setVisible(bool visible) const
 
     if (visible) {
         lv_obj_clear_flag(_main_obj.get(), LV_OBJ_FLAG_HIDDEN);
+        auto *table = _snapshot_table.get();
+        lv_anim_delete(table, cardEntry);
+        lv_anim_t anim;
+        lv_anim_init(&anim);
+        lv_anim_set_var(&anim, table);
+        lv_anim_set_exec_cb(&anim, cardEntry);
+        lv_anim_set_values(&anim, 20, 0);
+        lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+        lv_anim_set_duration(&anim, 175);
+        if (!lv_anim_start(&anim)) cardEntry(table, 0);
     } else {
         lv_obj_add_flag(_main_obj.get(), LV_OBJ_FLAG_HIDDEN);
+        if (lv_anim_delete(_snapshot_table.get(), cardEntry)) cardEntry(_snapshot_table.get(), 0);
     }
 
     return true;
@@ -188,6 +286,7 @@ bool RecentsScreen::addSnapshot(const RecentsScreenSnapshot::Conf &conf)
         ESP_UTILS_CHECK_FALSE_RETURN(ret.second, false, "Insert snapshot failed");
     }
 
+    lv_obj_clear_flag(_trash_icon.get(), LV_OBJ_FLAG_HIDDEN);
     ESP_UTILS_CHECK_FALSE_RETURN(scrollToSnapshotById(conf.id), false, "Scroll to snapshot failed");
 
     return true;
@@ -201,6 +300,7 @@ bool RecentsScreen::removeSnapshot(int id)
 
     int num = _id_snapshot_map.erase(id);
     ESP_UTILS_CHECK_FALSE_RETURN(num > 0, false, "Remove snapshot failed");
+    if (_id_snapshot_map.empty()) lv_obj_add_flag(_trash_icon.get(), LV_OBJ_FLAG_HIDDEN);
 
     return true;
 }
@@ -217,7 +317,7 @@ bool RecentsScreen::scrollToSnapshotById(int id)
     ESP_UTILS_CHECK_NULL_RETURN(snapshot_main_obj, false, "Invalid snapshot main object");
 
     lv_obj_add_flag(_snapshot_table.get(), LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_scroll_to_view(snapshot_main_obj, _data.flags.enable_table_scroll_anim ? LV_ANIM_ON : LV_ANIM_OFF);
+    lv_obj_scroll_to_view(snapshot_main_obj, LV_ANIM_OFF);
     lv_obj_clear_flag(_snapshot_table.get(), LV_OBJ_FLAG_SCROLLABLE);
 
     return true;
@@ -321,7 +421,7 @@ bool RecentsScreen::checkPointInsideMain(lv_point_t &point) const
     lv_obj_get_coords(_trash_obj.get(), &area);
     point_in_trash = _lv_area_is_point_on(&area, &point, lv_obj_get_style_radius(_trash_obj.get(), LV_PART_MAIN));
 
-    return point_in_main && !point_in_trash;
+    return point_in_main && (!point_in_trash || _id_snapshot_map.empty());
 }
 
 
@@ -516,8 +616,6 @@ bool RecentsScreen::calibrateData(const gui::StyleSize &screen_size, const base:
 
 bool RecentsScreen::updateByNewData(void)
 {
-    float h_factor = 0;
-    float w_factor = 0;
 
     ESP_UTILS_LOGD("Update(0x%p)", this);
     ESP_UTILS_CHECK_FALSE_RETURN(checkInitialized(), false, "Not initialized");
@@ -545,32 +643,16 @@ bool RecentsScreen::updateByNewData(void)
     // Table
     lv_obj_set_size(_snapshot_table.get(), _data.snapshot_table.main_size.width, _data.snapshot_table.main_size.height);
     lv_obj_set_style_pad_column(_snapshot_table.get(), _data.snapshot_table.main_layout_column_pad, 0);
+    lv_obj_set_style_text_font(_snapshot_table.get(),
+        static_cast<const lv_font_t *>(_data.snapshot_table.snapshot.title.text_font.font_resource), 0);
 
     // Trash
     lv_obj_set_size(_trash_obj.get(), _data.trash_icon.default_size.width, _data.trash_icon.default_size.height);
-    lv_img_set_src(_trash_icon.get(), _data.trash_icon.image.resource);
-    lv_obj_set_style_img_recolor(_trash_icon.get(), lv_color_hex(_data.trash_icon.image.recolor.color), 0);
-    lv_obj_set_style_img_recolor_opa(_trash_icon.get(), _data.trash_icon.image.recolor.opacity, 0);
-    h_factor = (float)(_data.trash_icon.default_size.height) /
-               ((lv_img_dsc_t *)_data.trash_icon.image.resource)->header.h;
-    w_factor = (float)(_data.trash_icon.default_size.width) /
-               ((lv_img_dsc_t *)_data.trash_icon.image.resource)->header.w;
-    if (h_factor < w_factor) {
-        _trash_icon_default_zoom = (int)(h_factor * LV_SCALE_NONE);
-        lv_image_set_scale(_trash_icon.get(), _trash_icon_default_zoom);
-    } else {
-        _trash_icon_default_zoom = (int)(w_factor * LV_SCALE_NONE);
-        lv_image_set_scale(_trash_icon.get(), _trash_icon_default_zoom);
-    }
-    h_factor = (float)(_data.trash_icon.press_size.height) /
-               ((lv_img_dsc_t *)_data.trash_icon.image.resource)->header.h;
-    w_factor = (float)(_data.trash_icon.press_size.width) /
-               ((lv_img_dsc_t *)_data.trash_icon.image.resource)->header.w;
-    if (h_factor < w_factor) {
-        _trash_icon_press_zoom = (int)(h_factor * LV_SCALE_NONE);
-    } else {
-        _trash_icon_press_zoom = (int)(w_factor * LV_SCALE_NONE);
-    }
+    lv_img_set_src(_trash_icon.get(), &clearImage);
+    if (_id_snapshot_map.empty()) lv_obj_add_flag(_trash_icon.get(), LV_OBJ_FLAG_HIDDEN);
+    _trash_icon_default_zoom = _data.trash_icon.default_size.height * LV_SCALE_NONE / buttonSide;
+    _trash_icon_press_zoom = _data.trash_icon.press_size.height * LV_SCALE_NONE / buttonSide;
+    lv_image_set_scale(_trash_icon.get(), _trash_icon_default_zoom);
     lv_obj_set_size(_trash_icon.get(), _data.trash_icon.default_size.width, _data.trash_icon.default_size.height);
     lv_obj_refr_size(_trash_icon.get());
 
@@ -644,3 +726,4 @@ void RecentsScreen::onTrashTouchEventCallback(lv_event_t *event)
 }
 
 } // namespace esp_brookesia::systems::phone
+

@@ -7,7 +7,7 @@
 | `https://media.example.com/bili` | `127.0.0.1:18791` | 视频目录、扫码、实时转码、离线任务 |
 | `https://media.example.com/ncm` | `127.0.0.1:18794` | 网易官方账号、曲库、封面、歌词、音源和中转 |
 
-v0.24.0 的板端会从配对的 `/bili` 地址推导**同一 HTTPS 域名**的 `/ncm`。两服务共用一份设备令牌。即便只部署网易云，也将同域的 `/bili` 地址写入板子。令牌只用于自己的设备和后端，每个信任域应独立部署；请勿把单账号服务共享给不受信任的设备。
+v0.25.0 的板端会从配对的 `/bili` 地址推导**同一 HTTPS 域名**的 `/ncm`。两服务共用一份设备令牌。即便只部署网易云，也将同域的 `/bili` 地址写入板子。令牌只用于自己的设备和后端，每个信任域应独立部署；请勿把单账号服务共享给不受信任的设备。
 
 ## 1. 准备目录和令牌
 
@@ -62,7 +62,7 @@ node device.cjs
 
 ## 4. 在同一域名提供 HTTPS
 
-[Caddy 示例](../server/selfhost/Caddyfile.example)使用 `handle_path` 去掉 `/bili`、`/ncm` 前缀，后端实际收到 `/v1/...`。哔哩的账户路由还要求代理覆盖写入 `X-Forwarded-Proto: https`。将示例内容与已有配置合并，把域名改成自己的；先 `caddy validate --config /etc/caddy/Caddyfile`，再按自己的部署方式加载。**不要用示例覆盖已有网站配置**。两服务可交给 systemd 管理；[两个用户服务模板](../server/selfhost/)与以上目录约定一致。
+[Caddy 示例](../server/selfhost/Caddyfile.example)使用 `handle_path` 去掉 `/bili`、`/ncm` 前缀，后端实际收到 `/v1/...`。哔哩的账户路由还要求代理覆盖写入 `X-Forwarded-Proto: https`。将示例内容与已有配置合并，把域名改成自己的。先 `caddy validate --config /etc/caddy/Caddyfile`，再按自己的部署方式加载。**不要用示例覆盖已有网站配置**。两服务可交给 systemd 管理；[两个用户服务模板](../server/selfhost/)与以上目录约定一致。
 
 ```sh
 curl -fsS https://media.example.com/bili/v1/health
@@ -100,3 +100,29 @@ python .\scripts\Provision-Bili.py --port COM9 --config-file "$env:USERPROFILE\p
 | 网易账号请求始终 `401` | 设备令牌和两个服务读入的令牌是否一致，代理是否保留 Authorization。 |
 | 网易资料正常、封面或中转失败 | Python 是否能导入 `PIL`，`NCM_PUBLIC_BASE` 是否与配对域名和 `/ncm` 路径一致。 |
 | 重启后又要扫码 | systemd 的用户、HOME、令牌文件和状态目录是否保持不变；同时区分平台授权是否已过期。 |
+
+## 6. 选装抖音和红果
+
+在同一个 HTTPS 站点下，手表会从 `/bili` 配对地址推导 `/douyin` 和 `/hongguo`。每个启用的服务都要使用该设备的配对令牌。只为已部署的服务启用代理路由，不要把浏览器调试端口暴露到公网。
+
+| 站点前缀 | 回环地址 | 配套说明 |
+| --- | --- | --- |
+| `/douyin` | `127.0.0.1:18796` | [抖音服务](../server/douyin_bridge/README.md)，需要专用浏览器与 Playwright。评论读取还依赖外部模块 |
+| `/hongguo` | `127.0.0.1:18797` | [红果网关](../server/hongguo_bridge/README.md)，保留同级 `douyin_bridge` 目录以复用转码代码 |
+
+将需要的 `handle_path` 放入示例站点的兜底 `handle` 之前。代理会去掉路径前缀并保留认证头。
+
+```caddy
+handle_path /douyin/* {
+    reverse_proxy 127.0.0.1:18796 {
+        flush_interval -1
+    }
+}
+handle_path /hongguo/* {
+    reverse_proxy 127.0.0.1:18797 {
+        flush_interval -1
+    }
+}
+```
+
+这两个服务使用独立的状态目录。不要公开浏览器用户目录、账号文件、配对文件、个人片库或缓存。仅使用有权访问和播放的内容。

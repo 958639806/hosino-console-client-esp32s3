@@ -12,6 +12,11 @@
 #include "esp_brookesia_phone_manager.hpp"
 #include "esp_brookesia_phone.hpp"
 
+// Brookesia samples the pointer independently of LVGL hit testing. Do not
+// dispatch a second gesture underneath a system panel. The weak hook lets
+// other Brookesia hosts continue to use the same manager without a panel.
+extern "C" bool hosino_shade_busy(void) __attribute__((weak));
+
 using namespace std;
 using namespace esp_brookesia::gui;
 
@@ -269,6 +274,7 @@ bool Manager::processStatusBarScreenChange(Screen screen, void *param)
     }
     ESP_UTILS_LOGD("Visual Mode: status bar(%d)", status_bar_visual_mode);
 
+    status_bar->setHomeBackdrop(screen == Screen::MAIN);
     ESP_UTILS_CHECK_FALSE_RETURN(status_bar->setVisualMode(status_bar_visual_mode), false,
                                  "Status bar set visual mode failed");
 
@@ -428,6 +434,7 @@ void Manager::onDisplayMainScreenLoadEventCallback(lv_event_t *event)
 
 void Manager::onAppLauncherGestureEventCallback(lv_event_t *event)
 {
+    if (hosino_shade_busy && hosino_shade_busy()) return;
     lv_event_code_t event_code = _LV_EVENT_LAST;
     Manager *manager = nullptr;
     AppLauncher *app_launcher = nullptr;
@@ -551,6 +558,7 @@ end:
 
 void Manager::onNavigationBarGestureEventCallback(lv_event_t *event)
 {
+    if (hosino_shade_busy && hosino_shade_busy()) return;
     lv_event_code_t event_code = _LV_EVENT_LAST;
     Manager *manager = nullptr;
     NavigationBar *navigation_bar = nullptr;
@@ -692,6 +700,7 @@ end:
 
 void Manager::onGestureNavigationPressingEventCallback(lv_event_t *event)
 {
+    if (hosino_shade_busy && hosino_shade_busy()) return;
     Manager *manager = nullptr;
     Gesture::Info *gesture_info = nullptr;
     base::Manager::NavigateType navigation_type = base::Manager::NavigateType::MAX;
@@ -732,6 +741,7 @@ void Manager::onGestureNavigationPressingEventCallback(lv_event_t *event)
 
 void Manager::onGestureNavigationReleaseEventCallback(lv_event_t *event)
 {
+    if (hosino_shade_busy && hosino_shade_busy()) return;
     Manager *manager = nullptr;
     Gesture::Info *gesture_info = nullptr;
     base::Manager::NavigateType navigation_type = base::Manager::NavigateType::MAX;
@@ -768,6 +778,7 @@ void Manager::onGestureNavigationReleaseEventCallback(lv_event_t *event)
 
 void Manager::onGestureMaskIndicatorPressingEventCallback(lv_event_t *event)
 {
+    if (hosino_shade_busy && hosino_shade_busy()) return;
     bool is_gesture_mask_enabled = false;
     int gesture_indicator_offset = 0;
     Manager *manager = nullptr;
@@ -848,6 +859,7 @@ void Manager::onGestureMaskIndicatorPressingEventCallback(lv_event_t *event)
 
 void Manager::onGestureMaskIndicatorReleaseEventCallback(lv_event_t *event)
 {
+    if (hosino_shade_busy && hosino_shade_busy()) return;
     Manager *manager = nullptr;
     Gesture *gesture = nullptr;
     Gesture::Info *gesture_info = nullptr;

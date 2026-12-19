@@ -1,0 +1,17 @@
+[Unit]
+Description=Hongguo watch gateway with a dedicated official browser
+PartOf=graphical-session.target
+After=graphical-session.target network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hosino-drama
+ExecStart=/opt/hosino-drama/.venv/bin/python -B hongguo_bridge/gateway.py --stock --port 18797 --token-file /etc/hosino/media-token --state /var/lib/hosino-hongguo --library /srv/hosino-drama --browser-profile %h/.local/share/hosino-hg-browser
+UMask=0077
+Restart=on-failure
+RestartSec=8
+KillSignal=SIGINT
+TimeoutStopSec=25
+
+[Install]
+WantedBy=graphical-session.target

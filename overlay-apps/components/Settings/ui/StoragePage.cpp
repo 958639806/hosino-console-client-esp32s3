@@ -15,6 +15,7 @@
 
 #include "../Settings.hpp"
 #include "SettingsUI.hpp"
+#include "hosino_chat_fonts.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_ota_ops.h"
@@ -81,6 +82,49 @@ void formatBytes(uint64_t bytes, char *buffer, size_t buffer_size)
     }
 }
 
+// The program partition and the mounted filesystem have different limits.
+// Always label their used/total values independently of raw chip capacity.
+lv_obj_t *addMeter(lv_obj_t *parent, int y, const char *title, uint32_t accent, lv_obj_t *&value)
+{
+    auto *name = lv_label_create(parent);
+    lv_label_set_text(name, title);
+    lv_obj_set_style_text_font(name, &hosino_font_18, 0);
+    lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, y);
+    value = lv_label_create(parent);
+    lv_label_set_text(value, "正在读取…");
+    lv_obj_set_style_text_font(value, &hosino_chat_font_16, 0);
+    lv_obj_set_style_text_color(value, lv_color_hex(0xd3dcf0), 0);
+    lv_obj_align(value, LV_ALIGN_TOP_RIGHT, 0, y + 1);
+    auto *bar = lv_bar_create(parent);
+    lv_obj_set_size(bar, lv_pct(100), 11);
+    lv_obj_align(bar, LV_ALIGN_TOP_LEFT, 0, y + 31);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(0x343c4e), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(accent), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_bar_set_range(bar, 0, 1000);
+    lv_bar_set_value(bar, 0, LV_ANIM_OFF);
+    return bar;
+}
+
+void updateMeter(lv_obj_t *bar, lv_obj_t *label, uint64_t used, uint64_t total, const char *fallback)
+{
+    if (!bar || !label) return;
+    if (!total || used > total) {
+        lv_label_set_text(label, fallback);
+        lv_bar_set_value(bar, 0, LV_ANIM_OFF);
+        return;
+    }
+    char value[32], limit[32];
+    formatBytes(used, value, sizeof(value));
+    formatBytes(total, limit, sizeof(limit));
+    lv_label_set_text_fmt(label, "%s / %s", value, limit);
+    const auto ratio = static_cast<int32_t>(1000.0 * static_cast<double>(used) / static_cast<double>(total) + 0.5);
+    lv_bar_set_value(bar, ratio, LV_ANIM_ON);
+}
+
 lv_obj_t *addActionButton(lv_obj_t *list, const char *text, lv_style_t &row_style,
                           lv_style_t &pressed_style, lv_event_cb_t callback, void *user_data)
 {
@@ -88,6 +132,11 @@ lv_obj_t *addActionButton(lv_obj_t *list, const char *text, lv_style_t &row_styl
     lv_obj_add_style(button, &row_style, LV_PART_MAIN);
     lv_obj_add_style(button, &pressed_style, LV_STATE_PRESSED);
     settings_ui::use_ellipsis_for_button_label(button);
+    lv_obj_set_flex_align(button, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_height(button, 54);
+    lv_obj_set_style_text_font(settings_ui::get_button_label(button), &hosino_font_18, 0);
+    lv_obj_set_style_text_color(button, lv_color_hex(0x85b7ff), 0);
+    lv_obj_set_style_text_color(button, lv_color_hex(0x8c909c), LV_STATE_DISABLED);
     lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, user_data);
     return button;
 }
@@ -312,12 +361,60 @@ void StoragePage::createUi()
     list = settings_ui::create_content_list(page_root);
     lv_obj_add_style(list, &style_list, LV_PART_MAIN);
 
+    auto *summary = lv_obj_create(list);
+    lv_obj_remove_style_all(summary);
+    lv_obj_set_size(summary, lv_pct(100), 148);
+    lv_obj_remove_flag(summary, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_radius(summary, 23, 0);
+    lv_obj_set_style_bg_opa(summary, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(summary, lv_color_hex(0x1d2b44), 0);
+    lv_obj_set_style_bg_grad_color(summary, lv_color_hex(settings_ui::COLOR_SURFACE), 0);
+    lv_obj_set_style_bg_grad_dir(summary, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_text_color(summary, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), 0);
+    lv_obj_set_style_pad_hor(summary, 20, 0);
+    lv_obj_set_style_pad_ver(summary, 18, 0);
+    app_meter = addMeter(summary, 0, "程序分区", 0x598fff, app_meter_label);
+    card_meter = addMeter(summary, 67, "内存卡", 0x48c6ad, card_meter_label);
+    operation_value = settings_ui::add_detail_row(list, "最近操作", "就绪", style_row);
+    lv_obj_set_style_text_font(operation_value, &hosino_chat_font_16, 0);
+    lv_obj_set_style_pad_row(lv_obj_get_parent(operation_value), 5, 0);
+    auto *actions = lv_obj_create(list);
+    lv_obj_remove_style_all(actions);
+    lv_obj_set_size(actions, lv_pct(100), 54);
+    lv_obj_remove_flag(actions, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(actions, 8, 0);
+    refresh_button = addActionButton(actions, LV_SYMBOL_REFRESH "  重新扫描存储卡", style_row,
+                                     style_pressed, actionEventCallback, this);
+    benchmark_button = addActionButton(actions, LV_SYMBOL_PLAY "  运行 4 MiB 测试", style_row,
+                                       style_pressed, actionEventCallback, this);
+    for (auto *button : {refresh_button, benchmark_button}) {
+        lv_obj_set_flex_grow(button, 1);
+        lv_obj_set_style_pad_hor(button, 8, 0);
+        lv_obj_set_style_text_align(settings_ui::get_button_label(button), LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
+    }
+    lv_obj_set_style_bg_color(benchmark_button, lv_color_hex(settings_ui::COLOR_ACCENT), 0);
+    lv_obj_set_style_bg_color(benchmark_button, lv_color_hex(0x2e68d5), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(benchmark_button, lv_color_hex(0x21252f), LV_STATE_DISABLED);
+    lv_obj_set_style_text_color(benchmark_button, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), 0);
+    settings_ui::add_section(list, "读写测试", style_section);
+    write_value = getValueLabel(
+        settings_ui::add_info_row(list, nullptr, "连续写入", "--", style_row));
+    read_value = getValueLabel(
+        settings_ui::add_info_row(list, nullptr, "连续读取", "--", style_row));
+    crc_value = getValueLabel(
+        settings_ui::add_info_row(list, nullptr, "数据校验", "尚未测试", style_row));
+
     settings_ui::add_section(list, "本机存储 · Flash", style_section);
     flash_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "物理容量", "正在读取…", style_row));
     app_size_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "固件占用", "--", style_row));
     app_partition_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "程序分区", "--", style_row));
-    unallocated_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "尾部未分配", "--", style_row));
+    app_free_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "程序分区可用", "--", style_row));
+    unallocated_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "程序分区后未分配", "--", style_row));
+    nvs_size_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "NVS 容量", "--", style_row));
     nvs_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "NVS 条目", "--", style_row));
+    nvs_free_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "NVS 可用", "--", style_row));
     settings_ui::add_detail_row(list, "本机文件空间", "当前未建立本机文件存储区，照片、音乐和录音保存到内存卡。", style_row);
     settings_ui::add_section(list, "运行内存", style_section);
     internal_ram_value = getValueLabel(settings_ui::add_info_row(list, nullptr, "内部可用", "--", style_row));
@@ -347,25 +444,11 @@ void StoragePage::createUi()
         settings_ui::add_info_row(list, nullptr, "时钟频率", "--", style_row));
     (void)settings_ui::add_info_row(list, nullptr, "检测方式", "手动重新扫描", style_row);
 
-    settings_ui::add_section(list, "读写测试", style_section);
-    write_value = getValueLabel(
-        settings_ui::add_info_row(list, nullptr, "连续写入", "--", style_row));
-    read_value = getValueLabel(
-        settings_ui::add_info_row(list, nullptr, "连续读取", "--", style_row));
-    crc_value = getValueLabel(
-        settings_ui::add_info_row(list, nullptr, "数据校验", "尚未测试", style_row));
-
     settings_ui::add_section(list, "操作", style_section);
-    refresh_button = addActionButton(list, LV_SYMBOL_REFRESH "  重新扫描存储卡", style_row,
-                                     style_pressed, actionEventCallback, this);
-    benchmark_button = addActionButton(list, LV_SYMBOL_PLAY "  运行 4 MiB 测试", style_row,
-                                       style_pressed, actionEventCallback, this);
     export_button = addActionButton(list, LV_SYMBOL_UPLOAD "  导出诊断信息", style_row,
                                     style_pressed, actionEventCallback, this);
     eject_button = addActionButton(list, LV_SYMBOL_EJECT "  安全弹出", style_row,
                                    style_pressed, actionEventCallback, this);
-    operation_value = getValueLabel(
-        settings_ui::add_info_row(list, nullptr, "最近操作", "就绪", style_row));
 }
 
 void StoragePage::destroyUi()
@@ -375,9 +458,11 @@ void StoragePage::destroyUi()
         lv_obj_delete(page_root);
         page_root = nullptr;
         list = nullptr;
+        app_meter = app_meter_label = card_meter = card_meter_label = nullptr;
         status_value = nullptr;
         card_value = filesystem_value = used_value = nullptr;
-        flash_value = app_size_value = app_partition_value = unallocated_value = nvs_value = nullptr;
+        flash_value = app_size_value = app_partition_value = app_free_value = unallocated_value = nvs_value = nullptr;
+        nvs_size_value = nvs_free_value = nullptr;
         internal_ram_value = psram_value = nullptr;
         capacity_value = nullptr;
         free_value = nullptr;
@@ -531,11 +616,14 @@ void StoragePage::applyInfo(const storage_service_info_t &info, esp_err_t info_r
     lv_label_set_text(status_value, text);
 
     const bool has_card = info.capacity_bytes != 0;
+    const bool space_valid = has_card && info_result == ESP_OK && info.filesystem_bytes > 0 &&
+                             info.filesystem_bytes >= info.free_bytes;
+    updateMeter(card_meter, card_meter_label,
+                space_valid ? info.filesystem_bytes - info.free_bytes : 0,
+                space_valid ? info.filesystem_bytes : 0, has_card ? "容量不可用" : storageStateText(info.state));
     lv_label_set_text(card_value, has_card && info.card_name[0] ? info.card_name : "--");
     lv_label_set_text(filesystem_value, has_card && info.filesystem[0] ? info.filesystem : "--");
     if (has_card) {
-        const bool space_valid = info_result == ESP_OK && info.filesystem_bytes > 0 &&
-                                 info.filesystem_bytes >= info.free_bytes;
         if (space_valid) {
             formatBytes(info.filesystem_bytes - info.free_bytes, text, sizeof(text));
             lv_label_set_text(used_value, text);
@@ -576,18 +664,23 @@ void StoragePage::readInternalStorage(WorkerResult &result)
         esp_image_metadata_t metadata = {};
         if (esp_image_get_metadata(&partition, &metadata) == ESP_OK) result.app_image_bytes = metadata.image_len;
     }
-    uint32_t last_end = 0;
+    // Gap following the running image partition, up to the next partition or
+    // physical end. Works for both the original and relocated NVS layouts.
+    const uint32_t app_end = running ? running->address + running->size : 0;
+    uint32_t next_start = result.flash_bytes;
     esp_partition_iterator_t item = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
     while (item) {
         const esp_partition_t *part = esp_partition_get(item);
-        const uint32_t end = part->address + part->size;
-        if (end > last_end) last_end = end;
+        if (part->address >= app_end && part->address < next_start) next_start = part->address;
+        if (part->type == ESP_PARTITION_TYPE_DATA && part->subtype == ESP_PARTITION_SUBTYPE_DATA_NVS &&
+            strcmp(part->label, "nvs") == 0) result.nvs_bytes = part->size;
         item = esp_partition_next(item);
     }
-    if (result.flash_bytes > last_end) result.unallocated_flash_bytes = result.flash_bytes - last_end;
+    if (running && next_start > app_end) result.unallocated_flash_bytes = next_start - app_end;
     nvs_stats_t stats = {};
     if (nvs_get_stats(nullptr, &stats) == ESP_OK) {
         result.nvs_valid = true;
+        result.nvs_available = stats.available_entries;
         result.nvs_used = stats.used_entries;
         result.nvs_total = stats.total_entries;
     }
@@ -609,6 +702,8 @@ void StoragePage::refreshMemory()
 void StoragePage::applyWorkerResult(const WorkerResult &result)
 {
     applyInfo(result.info, result.info_result);
+    updateMeter(app_meter, app_meter_label, result.app_image_bytes,
+                result.app_image_bytes ? result.app_partition_bytes : 0, "容量不可用");
     char value[64];
     auto bytes_label = [&](lv_obj_t *label, uint32_t bytes) {
         if (!label) return;
@@ -618,7 +713,20 @@ void StoragePage::applyWorkerResult(const WorkerResult &result)
     bytes_label(flash_value, result.flash_bytes);
     bytes_label(app_size_value, result.app_image_bytes);
     bytes_label(app_partition_value, result.app_partition_bytes);
+    if (app_free_value) {
+        if (result.app_image_bytes && result.app_partition_bytes >= result.app_image_bytes) {
+            formatBytes(result.app_partition_bytes - result.app_image_bytes, value, sizeof(value));
+            lv_label_set_text(app_free_value, value);
+        } else {
+            lv_label_set_text(app_free_value, "--");
+        }
+    }
     bytes_label(unallocated_value, result.unallocated_flash_bytes);
+    bytes_label(nvs_size_value, result.nvs_bytes);
+    if (nvs_free_value) {
+        if (result.nvs_valid) lv_label_set_text_fmt(nvs_free_value, "%u 项", (unsigned)result.nvs_available);
+        else lv_label_set_text(nvs_free_value, "--");
+    }
     if (nvs_value) {
         if (result.nvs_valid) lv_label_set_text_fmt(nvs_value, "%u / %u 项", (unsigned)result.nvs_used, (unsigned)result.nvs_total);
         else lv_label_set_text(nvs_value, "--");

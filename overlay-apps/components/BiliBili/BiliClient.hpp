@@ -25,11 +25,13 @@ struct Video {
     char bvid[16]{}, title[256]{}, author[96]{}, cover[384]{};
     uint64_t cid=0, author_mid=0;
     double duration=0, resume_seconds=0;
+    int64_t views=-1, danmaku=-1;
 };
 struct Row { Video video; uint64_t folder=0; unsigned count=0; };
 struct Part { uint64_t cid=0; double duration=0; char title[128]{}; };
 struct Comment {
     char id[21]{}, author[80]{}, message[385]{}, images[4][384]{};
+    char avatar[384]{};
     uint64_t author_mid=0;
     unsigned likes=0,replies=0;
 };
@@ -45,11 +47,27 @@ enum class MediaSource : uint8_t { Video, Live, Offline };
 enum class OfflineState : uint8_t { Idle, Preparing, Transferring, Saved, Cancelled, Failed };
 struct ExtraItem {
     char id[25]{}, kind[16]{}, title[161]{}, text[385]{}, author[81]{}, bvid[16]{}, cover[384]{};
+    char avatar[384]{};
     uint64_t mid=0, cid=0, article_id=0;
     bool active=false;
 };
 constexpr unsigned CatalogSize=12;
 struct CatalogItem { char title[145]{}, detail[97]{}, airdate[9]{}, airtime[7]{}; uint64_t season=0; bool published=false; };
+struct DirectItem {
+    uint64_t mid=0;
+    uint32_t timestamp=0,unread=0;
+    char name[97]{}, text[769]{}, picture[384]{}, seq[26]{}, id[26]{}, bvid[16]{}, kind[16]{};
+    bool mine=false,can_recall=false;
+    int8_t pinned=-1,muted=-1;
+};
+struct DirectPage {
+    uint64_t account=0,peer=0;
+    unsigned page=0,count=0;
+    bool more=false;
+    int8_t pinned=-1,muted=-1;
+    char name[97]{},avatar[384]{},latest[26]{};
+    DirectItem rows[PageSize]{};
+};
 enum class AccountState : uint8_t { Unknown, SignedOut, SignedIn, Reauthorize };
 inline bool canRequestQr(AccountState account) {
     return account==AccountState::SignedOut||account==AccountState::Reauthorize;
@@ -62,11 +80,18 @@ struct Model {
     AccountState account=AccountState::Unknown;
     char base[256]{}, error[192]{}, name[96]{}, vip[80]{}, login_id[96]{}, qr_url[1024]{}, qr_status[24]{};
     int64_t qr_deadline_us=0;
-    char session_id[96]{};
+    char session_id[96]{}, avatar[384]{};
+    std::shared_ptr<const DirectPage> direct;
+    uint32_t direct_serial=0;
+    CommentResult direct_result=CommentResult::None;
+    bool dm_recall=false,dm_settings=false;
     Row rows[PageSize]{}; unsigned count=0, page=1;
     Video selected{};
     char selected_description[513]{};
     uint64_t selected_views=0;
+    char selected_avatar[384]{}, author_avatar[384]{};
+    int64_t selected_likes=-1, selected_coins=-1, selected_favorites=-1, selected_shares=-1;
+    int64_t selected_replies=-1, selected_danmaku=-1;
     Part parts[PartCount]{}; unsigned part_count=0;
     Comment comments[PageSize]{}; unsigned comment_count=0;
     char comments_bvid[16]{}, comments_root[21]{};
@@ -107,7 +132,8 @@ enum class Op { Feed, Search, Detail, Me, Folders, Favorites, Qr, PollQr, Logout
     Configure, Play, Stop, Pause, Seek, Retry, ApplyVod, CheckCapabilities, Volume, Danmaku,
     Popular, Ranking, Dynamics, History, WatchLater, Related, Author, AuthorVideos, Comments, WatchLaterWrite,
     HotSearch, AnimeSchedule, CommentReplies, CommentWrite,
-    Extra, Interaction, PlayLive, OfflineList, OfflineDownload, OfflinePlay, OfflineRemove, OfflinePreview };
+    Extra, Interaction, PlayLive, OfflineList, OfflineDownload, OfflinePlay, OfflineRemove, OfflinePreview,
+    DirectList, DirectHistory, DirectSend, DirectRead, DirectRecall, DirectSetting };
 inline bool isVideoPage(Op op) {
     switch(op) {
         case Op::Feed: case Op::Search: case Op::Favorites: case Op::Popular: case Op::Ranking: case Op::Dynamics:
@@ -125,7 +151,7 @@ struct Command {
     uint64_t cid=0, folder=0, author_mid=0;
     ExtraKind extra_kind=ExtraKind::None;
     double position=0;
-    char text[385]{}, token[256]{}, bvid[16]{}, root_id[21]{}, parent_id[21]{}, extra_ref[25]{};
+    char text[385]{}, token[256]{}, bvid[16]{}, root_id[21]{}, parent_id[21]{}, extra_ref[26]{};
 };
 // Owned exclusively by the control worker. Only immutable list rows are
 // retained. Media, QR codes and pending commands never enter a page snapshot.

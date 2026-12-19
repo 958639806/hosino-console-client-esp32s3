@@ -30,3 +30,16 @@ cookies.json
 *.pem
 *.key
 
+
+# Per-device files and runtime data
+desk-watch.json
+private-backup*.bin
+server/desk_watch/.venv/
+server/.venv/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+**/browser-profile/
+**/player-work/

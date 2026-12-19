@@ -32,6 +32,8 @@ namespace esp_brookesia::apps
         bool run(void) override;
         void showRootPage();
         void requestRootPage();
+        // System shortcuts pass a static route literal or nullptr for home.
+        bool showShortcut(const char *page_name);
 
     protected:
         Settings(bool use_status_bar, bool use_navigation_bar);
@@ -61,7 +63,10 @@ namespace esp_brookesia::apps
         bool canNavigate() const;
         void cancelNavigation();
         void requestPage(const char *page_name);
-        void add_button_with_arrow(const void *icon, const char *text);
+        void refresh_summary();
+        void toggle_search(bool open);
+        void filter_results();
+        static void search_key(lv_event_t *e);
         void create_settings_ui();
         void destroy_settings_ui();
         void event_handler(lv_event_t *e);
@@ -74,10 +79,13 @@ namespace esp_brookesia::apps
         static Settings *_instance;
         lv_obj_t *page_root;
         lv_obj_t *list1;
-        lv_style_t style_list;
-        lv_style_t style_list_btn;
-        lv_style_t style_list_text;
-        lv_style_t style_list_btn_pressed;
+        lv_obj_t *_summary[7]{};
+        lv_obj_t *_search_panel = nullptr, *_search_text = nullptr, *_results = nullptr;
+        lv_timer_t *_summary_timer = nullptr;
+        int _home_scroll = 0;
+        int _search_scroll = 0;
+        bool _restore_search = false;
+        char _query[21]{};
         ActivePage active_page;
         lv_obj_t *_app_screen = nullptr;
         bool _foreground = false;

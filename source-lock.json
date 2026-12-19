@@ -15,5 +15,5 @@
     "flash_offset": "0x0",
     "note": "Official published recovery image; not a backup of the user's physical board or its settings"
   },
-  "purpose": "v0.24.0: release build of the 20-app desktop for ESP32-S3-Touch-AMOLED-2.16"
+  "purpose": "v0.25.0 release build of the 26-app desktop for ESP32-S3-Touch-AMOLED-2.16"
 }

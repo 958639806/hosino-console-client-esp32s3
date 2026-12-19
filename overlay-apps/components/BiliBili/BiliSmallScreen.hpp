@@ -9,10 +9,17 @@
 namespace esp_brookesia::apps::bili {
 
 enum class BiliLanding : uint8_t { Recommended, Discover, Profile, Count };
-enum class BiliTheme : uint8_t { Night, Slate, Rose, Count };
+enum class BiliTheme : uint8_t { Night, Slate, Rose, Day, Count };
 enum class BiliMenuItem : uint8_t { Recommended, Discover, Profile, Search, Offline, History, Settings, Count };
 
 struct BiliThemePalette { uint32_t background, surface, accent, muted, text; };
+
+struct ExperiencePrefs {
+    bool avatars=true, hdCovers=true, showStats=true, previewMessages=true;
+    bool rememberSearch=true, rememberProgress=true, autoFold=true, animate=true;
+    esp_err_t load();
+    esp_err_t save() const;
+};
 
 class BiliSmallScreenPrefs {
 public:
@@ -35,7 +42,7 @@ public:
 
 private:
     BiliLanding _landing=BiliLanding::Recommended;
-    BiliTheme _theme=BiliTheme::Night;
+    BiliTheme _theme=BiliTheme::Day;
     static constexpr std::array<BiliMenuItem,MenuCount> DefaultMenu{
         BiliMenuItem::Recommended, BiliMenuItem::Discover, BiliMenuItem::Search, BiliMenuItem::Offline,
         BiliMenuItem::History, BiliMenuItem::Profile, BiliMenuItem::Settings,

@@ -6,7 +6,7 @@ from urllib.error import URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from bili import clean, cover_url, wbi_parameters
+from bili import avatar_url, clean, cover_url, wbi_parameters
 from catalog import _read_public_json
 from common import ApiError, bvid, page, positive, require
 from watch import number, obj, result, rows, split_items, utf8_limit, video, video_rows
@@ -84,7 +84,8 @@ def pictures(values):
 
 def person(row):
     return {"mid": number(row.get("mid")), "name": text(row.get("uname") or row.get("name"), 95),
-            "avatar": picture(row.get("face")), "description": text(row.get("sign") or row.get("usign"), 256)}
+            "avatar": avatar_url(row.get("face") or row.get("upic") or row.get("avatar")),
+            "description": text(row.get("sign") or row.get("usign"), 256)}
 
 
 def season(row):
@@ -119,6 +120,7 @@ def dynamic_item(row, allow_original=True):
         bvid_value = ""
     liked, repost, reply = (obj(statistic.get(key)) for key in ("like", "forward", "comment"))
     item = {"id": identifier, "kind": kind, "author": text(author.get("name"), 95),
+            "avatar": avatar_url(author.get("face") or author.get("avatar")),
             "author_mid": number(author.get("mid")), "title": text(archive.get("title") or opus.get("title") or article.get("title"), 255),
             "text": text(body, 640), "images": pictures(sources), "bvid": bvid_value, "cover": picture(archive.get("cover")),
             "created_at": number(author.get("pub_ts")), "likes": number(liked.get("count")),
@@ -166,6 +168,8 @@ def notification(row, kind):
     return {"id": identifier, "title": text(payload.get("title") or row.get("title"), 180),
             "text": text(payload.get("source_content") or payload.get("target_reply_content") or row.get("content"), 384),
             "author": text(user.get("nickname") or user.get("uname") or user.get("name"), 95),
+            "author_mid": number(user.get("mid") or user.get("uid")),
+            "avatar": avatar_url(user.get("avatar") or user.get("face") or user.get("avatar_url")),
             "created_at": number(timestamp or row.get("mtime")), "bvid": match[1] if match else ""}
 
 

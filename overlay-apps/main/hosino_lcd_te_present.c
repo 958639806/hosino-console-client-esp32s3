@@ -39,11 +39,19 @@
 static const lv_area_t s_full_area = {0, 0, PANEL_WIDTH - 1, PANEL_HEIGHT - 1};
 
 typedef struct {
+    uint32_t checked, video_rows; // logical rows
+    uint32_t mismatch, fixed;     // whole strips
+    uint32_t dark;                // short dark runs in the source, not errors
+    uint16_t last_bad_y, last_dark_y;
+} row_guard_stats_t;
+
+typedef struct {
     uint32_t reused_latest;
     uint32_t preferred_other;
     uint32_t repaired_frames;
     uint32_t repair_max_us;
     uint64_t repair_total_bytes;
+    row_guard_stats_t rows;
 } canvas_stats_t;
 
 typedef struct {
@@ -319,6 +327,94 @@ static bool select_internal_strip_copy(uint16_t *draw, size_t bytes, native_copy
 }
 #endif
 
+#ifdef HOSINO_TE_ASYNC
+// Only the GUI producer touches this state. The sender receives immutable
+// counters in the published canvas profile, never a pointer to the draw strip.
+static struct {
+    int x, width, next_y;
+    bool bright;
+    unsigned dark_run;
+} s_row_tail;
+
+static bool verify_scalar_strip(const uint16_t *canvas, const uint16_t *pixels, size_t stride,
+                                int x, int y, int width, int height)
+{
+    // Fault path only. Check every rewritten pixel, not just the samples.
+    for (int col = 0; col < width; ++col) {
+        const volatile uint16_t *native = canvas + (PANEL_HEIGHT - 1 - x - col) * PANEL_WIDTH + y;
+        for (int row = 0; row < height; ++row) {
+            const uint16_t p = pixels[row * stride + col];
+            if (native[row] != (NATIVE_SWAP_BYTES ? __builtin_bswap16(p) : p)) return false;
+        }
+    }
+    return true;
+}
+
+static void guard_rows(uint16_t *canvas, const uint16_t *src, size_t stride,
+                       int x, int y, int width, int height, bool first, const uint16_t *video)
+{
+    if (first || x != s_row_tail.x || width != s_row_tail.width || y != s_row_tail.next_y) {
+        s_row_tail.bright = false;
+        s_row_tail.dark_run = 0;
+    }
+    s_row_tail.x = x;
+    s_row_tail.width = width;
+    s_row_tail.next_y = y + height;
+    if (width < 160) return;
+
+    row_guard_stats_t *stats = &s_async.canvas_stats.rows;
+    stats->checked += height;
+    if (video) stats->video_rows += height;
+    int bad = -1;
+    // Eight sectors per logical row. Vary the position within each sector
+    // across frames. Walk native pixels contiguously (up to one cache line)
+    // while the source is still the LVGL/verified internal strip.
+    for (int off = 0; off < height; off += 32) {
+        uint8_t light[32] = {0};
+        const int lines = LV_MIN(32, height - off);
+        for (unsigned sample = 0; sample < 8; ++sample) {
+            const unsigned phase = (s_async.published + sample * 5U) & 15U;
+            const int col = (int)(((sample * 16U + phase) * (unsigned)width) >> 7);
+            const volatile uint16_t *native =
+                canvas + (PANEL_HEIGHT - 1 - x - col) * PANEL_WIDTH + y + off;
+            const uint16_t *source = src + off * stride + col;
+            for (int row = 0; row < lines; ++row) {
+                const uint16_t p = source[row * stride];
+                const uint16_t expected = NATIVE_SWAP_BYTES ? __builtin_bswap16(p) : p;
+                if (native[row] != expected && bad < 0) bad = y + off + row;
+                const uint16_t rgb = NATIVE_SWAP_BYTES ? p : __builtin_bswap16(p);
+                // Bit 7: any channel >=16. Low bits count samples with a
+                // channel >=32. A dark run is diagnostic only, never patched.
+                if (rgb & 0xf79eU) light[row] |= 0x80U;
+                if (rgb & 0xe71cU) ++light[row];
+            }
+        }
+        for (int row = 0; row < lines; ++row) {
+            if (!light[row]) {
+                if (s_row_tail.bright) ++s_row_tail.dark_run;
+                continue;
+            }
+            const bool bright = (light[row] & 0x7fU) >= 4;
+            if (bright && s_row_tail.dark_run && s_row_tail.dark_run <= 8) {
+                ++stats->dark;
+                stats->last_dark_y = y + off + row - s_row_tail.dark_run;
+            }
+            s_row_tail.bright = bright;
+            s_row_tail.dark_run = 0;
+        }
+    }
+    if (bad < 0) return;
+    ++stats->mismatch;
+    stats->last_bad_y = bad;
+    // Until publication the source is stable, and no sender can own canvas.
+    // Direct video also retains the original decoded frame for this retry.
+    const uint16_t *original = video ? video : src;
+    hosino_lcd_copy_native_rgb565(canvas, original, stride, PANEL_WIDTH, PANEL_HEIGHT,
+                                  x, y, width, height, NATIVE_SWAP_BYTES);
+    if (verify_scalar_strip(canvas, original, stride, x, y, width, height)) ++stats->fixed;
+}
+#endif
+
 static void compose(uint16_t *canvas, const lv_area_t *area, const uint16_t *pixels, size_t stride)
 {
 #ifdef HOSINO_TE_ASYNC
@@ -326,6 +422,10 @@ static void compose(uint16_t *canvas, const lv_area_t *area, const uint16_t *pix
                                                   32U * PANEL_WIDTH * sizeof(uint16_t);
     copy_region(verified ? s_strip_copy_mode : s_copy_mode, canvas, pixels, stride, area->x1, area->y1,
                 lv_area_get_width(area), lv_area_get_height(area));
+    if (s_async.worker) {
+        guard_rows(canvas, pixels, stride, area->x1, area->y1, lv_area_get_width(area),
+                   lv_area_get_height(area), !s_presenter.dirty_valid, NULL);
+    }
 #else
     hosino_lcd_copy_native_rgb565(canvas, pixels, stride, PANEL_WIDTH, PANEL_HEIGHT,
                                   area->x1, area->y1, lv_area_get_width(area),
@@ -444,6 +544,11 @@ static bool transfer(const uint16_t *canvas, lv_area_t area, const frame_profile
                  profile->canvas.reused_latest, profile->canvas.preferred_other,
                  profile->canvas.repaired_frames, profile->canvas.repair_total_bytes,
                  profile->canvas.repair_max_us);
+        const row_guard_stats_t *rows = &profile->canvas.rows;
+        ESP_LOGI("lcd_row_guard", "checked=%" PRIu32 " video=%" PRIu32 " mismatch=%" PRIu32
+                 " fixed=%" PRIu32 " dark=%" PRIu32 " bad_y=%u dark_y=%u",
+                 rows->checked, rows->video_rows, rows->mismatch, rows->fixed, rows->dark,
+                 (unsigned)rows->last_bad_y, (unsigned)rows->last_dark_y);
 #endif
         s_presenter.stats_at_us = now + STATS_PERIOD_US;
     }
@@ -657,6 +762,7 @@ bool hosino_lcd_present_video_pixels(const lv_area_t *area, const uint16_t *pixe
         const size_t count = (size_t)width * rows;
         memcpy(s_verified_strip, pixels, count * sizeof(*pixels));
         copy_region(s_strip_copy_mode, dst, s_verified_strip, width, area->x1, y, width, rows);
+        guard_rows(dst, s_verified_strip, width, area->x1, y, width, rows, y == area->y1, pixels);
         pixels += count;
         y += rows;
     }

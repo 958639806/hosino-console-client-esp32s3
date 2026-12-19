@@ -5,7 +5,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from bili import clean, cover_url, video_row, wbi_parameters
+from bili import avatar_url, clean, cover_url, video_row, wbi_parameters
 from common import ApiError, bvid, page, positive, require
 
 
@@ -87,6 +87,7 @@ def dynamic_row(row):
     archive = obj(obj(obj(modules.get("module_dynamic")).get("major")).get("archive"))
     return video({"bvid": archive.get("bvid"), "title": archive.get("title"),
                   "author": author.get("name"), "author_mid": number(author.get("mid")),
+                  "author_face": author.get("face"), "stat": archive.get("stat"),
                   "cover": archive.get("cover"), "duration": archive.get("duration_text")})
 
 
@@ -104,6 +105,7 @@ def comment_row(row):
     text = utf8_limit("".join(char for char in (message if isinstance(message, str) else "")
                               if char >= " " or char == "\n"), COMMENT_BYTES)
     return {"id": identifier, "text": text, "author": utf8_limit(clean(author.get("uname"), 40), 79),
+            "avatar": avatar_url(author.get("avatar") or author.get("face")),
             "author_mid": number(author.get("mid")), "likes": number(row.get("like")),
             "created_at": number(row.get("ctime")), "replies": number(row.get("rcount")), "images": images}
 
@@ -342,6 +344,7 @@ class WatchFeatures:
                     raise ApiError("comment_send_unconfirmed", "发送结果未确认，请先刷新评论核对", 502) from None
                 raise
             finally:
+                self.client.cache.pop(("detail", identifier), None)
                 for key in list(self.client.cache):
                     if key[0] in {"comments", "comment-replies"} and key[1] == identifier:
                         self.client.cache.pop(key)
@@ -362,7 +365,7 @@ class WatchFeatures:
             card = obj(data.get("card"))
             require(number(card.get("mid")) == mid, "author_response", "UP主信息暂时不可用", 502)
             return {"mid": mid, "name": utf8_limit(clean(card.get("name"), 40), 95),
-                    "avatar": cover_url(card.get("face")),
+                    "avatar": avatar_url(card.get("face")),
                     "description": utf8_limit(clean(card.get("sign"), 160), 256)}
 
         return self.client.cached(("author", mid), 120, fetch)

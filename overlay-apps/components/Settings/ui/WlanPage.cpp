@@ -3,7 +3,7 @@
 #include "WlanPage.hpp"
 #include "WlanPhyRate.hpp"
 #include "../Settings.hpp"
-#include "SettingsUI.hpp"
+#include "SettingsConnectivity.hpp"
 #include "system_status.hpp"
 
 #define ESP_UTILS_LOG_TAG "BS:WlanPage"
@@ -292,14 +292,9 @@ namespace esp_brookesia::apps
         list1 = settings_ui::create_content_list(page_root);
         lv_obj_add_style(list1, &style_list, LV_PART_MAIN);
 
-        settings_ui::add_section(list1, "网络", style_list_text);
-
-        lv_obj_t *wlan_btn = lv_list_add_button(list1, nullptr, "Wi-Fi");
-        lv_obj_add_style(wlan_btn, &style_list_btn, LV_PART_MAIN);
-        settings_ui::use_ellipsis_for_button_label(wlan_btn);
-
-        wlan_switch = lv_switch_create(wlan_btn);
-        lv_obj_set_size(wlan_switch, round_page ? 54 : 64, round_page ? 30 : 36);
+        wlan_switch = settings_ui::connectivity_header(list1, style_list_btn, LV_SYMBOL_WIFI,
+                                                        "Wi-Fi", network_status);
+        if (!wifi_enabled) lv_label_set_text(network_status, "Wi-Fi 已关闭");
         lv_obj_remove_state(wlan_switch, LV_STATE_CHECKED);
 
         lv_obj_add_event_cb(wlan_switch, [](lv_event_t *e)
@@ -313,12 +308,18 @@ namespace esp_brookesia::apps
         },
         LV_EVENT_VALUE_CHANGED, nullptr);
 
-        lv_obj_add_state(wlan_btn, LV_STATE_DISABLED);
-        network_status = settings_ui::add_detail_row(list1, "连接状态", "正在读取…", style_list_btn);
-        link_rate_label = settings_ui::add_detail_row(list1, "接收链路速率 · 点此重测", "正在读取…", style_list_btn);
+        link_rate_label = settings_ui::add_detail_row(list1, "接收链路速率", "正在读取…", style_list_btn);
         auto *rate_row = lv_obj_get_parent(link_rate_label);
-        lv_obj_set_style_text_font(lv_obj_get_child(rate_row, 0), &hosino_chat_font_16, 0);
+        lv_obj_add_style(rate_row, &style_list_btn_pressed, LV_STATE_PRESSED);
+        lv_obj_set_style_pad_row(rate_row, 7, 0);
+        auto *retry = lv_label_create(rate_row);
+        lv_obj_add_flag(retry, LV_OBJ_FLAG_IGNORE_LAYOUT);
+        lv_label_set_text(retry, "点此重测");
+        lv_obj_set_style_text_font(retry, &hosino_chat_font_16, 0);
+        lv_obj_set_style_text_color(retry, lv_color_hex(0x8dbbff), 0);
+        lv_obj_align(retry, LV_ALIGN_TOP_RIGHT, 0, 1);
         lv_obj_set_style_text_font(link_rate_label, &hosino_chat_font_16, 0);
+        lv_obj_set_style_text_line_space(link_rate_label, 4, 0);
         lv_obj_add_flag(rate_row, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(rate_row, [](lv_event_t *event) {
             auto *page = static_cast<WlanPage *>(lv_event_get_user_data(event));
@@ -333,6 +334,11 @@ namespace esp_brookesia::apps
             lv_obj_add_style(button, &style_list_btn, LV_PART_MAIN);
             lv_obj_add_style(button, &style_list_btn_pressed, LV_STATE_PRESSED);
             settings_ui::use_ellipsis_for_button_label(button);
+            lv_obj_set_flex_align(button, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            auto *name = settings_ui::get_button_label(button);
+            lv_obj_set_style_text_font(name, &hosino_font_18, 0);
+            lv_obj_set_style_text_color(name, lv_color_hex(button == forget_button ? 0xff8286 : 0x8dbbff), 0);
+            lv_obj_set_style_text_font(lv_obj_get_child(button, 0), &lv_font_montserrat_18, 0);
             lv_obj_add_event_cb(button, networkActionCallback, LV_EVENT_CLICKED, this);
             lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
         }
@@ -356,29 +362,40 @@ namespace esp_brookesia::apps
             keyboard_height = 1;
         }
 
-        spinner = lv_spinner_create(page_root);
-        lv_obj_set_size(spinner, round_page ? 56 : 72, round_page ? 56 : 72);
-        lv_obj_align(spinner, LV_ALIGN_CENTER, 0, round_page ? 8 : 36);
+        spinner = lv_obj_create(page_root);
+        lv_obj_remove_style_all(spinner);
+        lv_obj_set_size(spinner, content_width, 124);
+        lv_obj_align(spinner, LV_ALIGN_CENTER, 0, 10);
+        lv_obj_remove_flag(spinner, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_arc_width(spinner, 4, LV_PART_MAIN);
-        lv_obj_set_style_arc_width(spinner, 4, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_color(spinner, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_INDICATOR);
+        auto *wheel = lv_spinner_create(spinner);
+        lv_obj_set_size(wheel, 56, 56);
+        lv_obj_align(wheel, LV_ALIGN_TOP_MID, 0, 7);
+        lv_obj_set_style_arc_width(wheel, 4, LV_PART_MAIN);
+        lv_obj_set_style_arc_width(wheel, 4, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(wheel, lv_color_hex(0x202b41), LV_PART_MAIN);
+        lv_obj_set_style_arc_color(wheel, lv_color_hex(settings_ui::COLOR_ACCENT), LV_PART_INDICATOR);
+        label = lv_label_create(spinner);
+        lv_label_set_text(label, "正在搜索附近网络…");
+        lv_obj_set_style_text_font(label, &hosino_chat_font_16, 0);
+        lv_obj_set_style_text_color(label, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), 0);
+        lv_obj_align(label, LV_ALIGN_TOP_MID, 0, 84);
 
         password_title = lv_label_create(page_root);
         lv_label_set_text(password_title, "连接无线网络");
         lv_label_set_long_mode(password_title, LV_LABEL_LONG_MODE_DOTS);
         lv_obj_set_width(password_title, content_width);
-        lv_obj_set_style_text_font(password_title,
-                                   round_page ? &hosino_font_18 : &hosino_font_20,
-                                   LV_PART_MAIN);
+        lv_obj_set_style_text_font(password_title, &hosino_chat_font_16, LV_PART_MAIN);
+        lv_obj_set_style_text_align(password_title, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_height(password_title, 24);
         lv_obj_set_style_text_color(password_title, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
-        lv_obj_align(password_title, LV_ALIGN_TOP_MID, 0, header_bottom + (round_page ? 12 : 20));
+        lv_obj_align(password_title, LV_ALIGN_TOP_MID, 0, header_bottom + 10);
         lv_obj_add_flag(password_title, LV_OBJ_FLAG_HIDDEN);
 
         ta = lv_textarea_create(page_root);
         lv_obj_add_flag(ta, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_size(ta, content_width, round_page ? 52 : 64);
-        lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, header_bottom + (round_page ? 44 : 64));
+        lv_obj_set_size(ta, content_width, round_page ? 52 : 60);
+        lv_obj_align(ta, LV_ALIGN_TOP_MID, 0, header_bottom + 43);
 
         lv_textarea_set_password_mode(ta, true);
         lv_textarea_set_max_length(ta, sizeof(wifi_pwd) - 1);
@@ -387,8 +404,11 @@ namespace esp_brookesia::apps
         lv_obj_set_style_bg_color(ta, lv_color_hex(settings_ui::COLOR_SURFACE), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_MAIN);
         lv_obj_set_style_border_color(ta, lv_color_hex(settings_ui::COLOR_BORDER), LV_PART_MAIN);
+        lv_obj_set_style_border_color(ta, lv_color_hex(settings_ui::COLOR_ACCENT), LV_STATE_FOCUSED);
         lv_obj_set_style_border_width(ta, 2, LV_PART_MAIN);
-        lv_obj_set_style_radius(ta, 6, LV_PART_MAIN);
+        lv_obj_set_style_pad_hor(ta, 18, 0);
+        lv_obj_set_style_pad_ver(ta, 15, 0);
+        lv_obj_set_style_radius(ta, 18, LV_PART_MAIN);
         lv_obj_set_style_text_color(ta, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_set_style_text_color(ta, lv_color_hex(settings_ui::COLOR_SECONDARY_TEXT), LV_PART_TEXTAREA_PLACEHOLDER);
         lv_obj_set_style_text_font(ta,
@@ -405,18 +425,21 @@ namespace esp_brookesia::apps
         lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_size(kb, content_width, keyboard_height);
         lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, -keyboard_bottom);
-        lv_obj_set_style_bg_color(kb, lv_color_hex(0x181818), LV_PART_MAIN);
-        lv_obj_set_style_border_color(kb, lv_color_hex(settings_ui::COLOR_BORDER), LV_PART_MAIN);
-        lv_obj_set_style_border_width(kb, 2, LV_PART_MAIN);
-        lv_obj_set_style_radius(kb, 6, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(kb, lv_color_hex(0x333333), LV_PART_ITEMS);
+        lv_obj_set_style_bg_color(kb, lv_color_hex(settings_ui::COLOR_BACKGROUND), LV_PART_MAIN);
+        lv_obj_set_style_border_width(kb, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_all(kb, 0, LV_PART_MAIN);
+        lv_obj_set_style_pad_row(kb, 6, LV_PART_MAIN);
+        lv_obj_set_style_pad_column(kb, 4, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(kb, lv_color_hex(0x2a2d36), LV_PART_ITEMS);
+        lv_obj_set_style_bg_color(kb, lv_color_hex(settings_ui::COLOR_ACCENT),
+                                  static_cast<lv_style_selector_t>(LV_PART_ITEMS) | LV_STATE_PRESSED);
         lv_obj_set_style_text_color(kb, lv_color_hex(settings_ui::COLOR_PRIMARY_TEXT), LV_PART_ITEMS);
         lv_obj_set_style_text_font(kb,
                                    round_page ? &hosino_font_16 : &hosino_font_18,
                                    LV_PART_ITEMS);
-        lv_obj_set_style_border_color(kb, lv_color_hex(0x555555), LV_PART_ITEMS);
-        lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
-        lv_obj_set_style_radius(kb, 4, LV_PART_ITEMS);
+        lv_obj_set_style_border_width(kb, 0, LV_PART_ITEMS);
+        lv_obj_set_style_shadow_width(kb, 0, LV_PART_ITEMS);
+        lv_obj_set_style_radius(kb, 10, LV_PART_ITEMS);
         lv_keyboard_set_textarea(kb, ta);
         lv_obj_add_event_cb(kb, kb_event_cb, LV_EVENT_ALL, this);
     }
@@ -456,17 +479,25 @@ namespace esp_brookesia::apps
         const bool paused = brookesia::system_status::is_wifi_reconnect_paused();
         const bool busy = command_busy.load();
         const int error = action_error.load();
-        if (busy) lv_label_set_text(network_status, "正在处理…");
-        else if (error != ESP_OK) lv_label_set_text_fmt(network_status, "操作失败：%s", esp_err_to_name(error));
-        else if (!state.wifi_enabled) lv_label_set_text(network_status, "Wi-Fi 已关闭");
-        else if (state.wifi_connected) lv_label_set_text_fmt(network_status, "已连接 · %d dBm", state.wifi_rssi);
-        else if (paused) lv_label_set_text(network_status, saved ? "已断开，保留密码" : "已忘记网络");
+        char message[96];
+        const char *description = nullptr;
+        if (busy) description = "正在处理…";
+        else if (error != ESP_OK) {
+            snprintf(message, sizeof(message), "操作失败：%s", esp_err_to_name(error));
+            description = message;
+        } else if (!state.wifi_enabled) description = "Wi-Fi 已关闭";
+        else if (state.wifi_connected) {
+            snprintf(message, sizeof(message), "已连接 · %d dBm", state.wifi_rssi);
+            description = message;
+        } else if (paused) description = saved ? "已断开，保留密码" : "已忘记网络";
         else if (saved && (state.wifi_disconnect_reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
                            state.wifi_disconnect_reason == WIFI_REASON_HANDSHAKE_TIMEOUT))
-            lv_label_set_text(network_status, "无线握手超时，稍后重试");
+            description = "无线握手超时，稍后重试";
         else if (saved && state.wifi_disconnect_reason == WIFI_REASON_AUTH_FAIL)
-            lv_label_set_text(network_status, "无线认证失败，请检查密码");
-        else lv_label_set_text(network_status, saved ? "未连接，可重新连接" : "请选择网络");
+            description = "无线认证失败，请检查密码";
+        else description = saved ? "未连接，可重新连接" : "请选择网络";
+        if (strcmp(lv_label_get_text(network_status), description)) lv_label_set_text(network_status, description);
+        settings_ui::apply_connection_tint(network_status, state.wifi_connected, error != ESP_OK);
         auto visibility = [](lv_obj_t *object, bool visible) {
             if (!object) return;
             if (visible) lv_obj_remove_flag(object, LV_OBJ_FLAG_HIDDEN);
@@ -499,9 +530,14 @@ namespace esp_brookesia::apps
                 char stored_ssid[33] = {};
                 copy_bounded_ssid(stored_ssid, sizeof(stored_ssid), config.sta.ssid,
                                   sizeof(config.sta.ssid));
-                lv_label_set_text(connected_text, state.wifi_connected ? "已连接网络" : "已保存网络");
-                lv_list_set_button_text(list1, conn_btn, stored_ssid);
-                lv_label_set_text(wifi_icon, state.wifi_connected ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE);
+                const auto *section = state.wifi_connected ? "已连接网络" : "已保存网络";
+                const auto *icon = state.wifi_connected ? LV_SYMBOL_OK : LV_SYMBOL_CLOSE;
+                if (strcmp(lv_label_get_text(connected_text), section)) lv_label_set_text(connected_text, section);
+                if (strcmp(lv_list_get_button_text(list1, conn_btn), stored_ssid))
+                    lv_list_set_button_text(list1, conn_btn, stored_ssid);
+                if (strcmp(lv_label_get_text(wifi_icon), icon)) lv_label_set_text(wifi_icon, icon);
+                const auto fill = lv_color_hex(state.wifi_connected ? 0x235ec8 : settings_ui::COLOR_SURFACE);
+                if (!lv_color_eq(lv_obj_get_style_bg_color(conn_btn, LV_PART_MAIN), fill)) lv_obj_set_style_bg_color(conn_btn, fill, 0);
                 lv_obj_remove_flag(conn_btn, LV_OBJ_FLAG_CLICKABLE);
             }
         }
@@ -529,6 +565,7 @@ namespace esp_brookesia::apps
             lv_obj_add_state(wlan_switch, LV_STATE_DISABLED);
         }
         if (spinner) {
+            lv_label_set_text(label, "正在搜索附近网络…");
             lv_obj_remove_flag(spinner, LV_OBJ_FLAG_HIDDEN);
         }
         if (list1) {
@@ -657,6 +694,7 @@ namespace esp_brookesia::apps
                 page->Wifi_state = CONNECTING;
                 lv_obj_add_flag(page->kb, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_add_flag(page->ta, LV_OBJ_FLAG_HIDDEN);
+                lv_label_set_text(page->label, "正在连接…");
                 lv_obj_remove_flag(page->spinner, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_add_state(page->wlan_switch, LV_STATE_DISABLED);
                 lv_obj_add_flag(page->list1, LV_OBJ_FLAG_HIDDEN);
@@ -715,12 +753,16 @@ namespace esp_brookesia::apps
         self->conn_btn = lv_list_add_button(self->list1, nullptr, "SSID");
         lv_obj_add_style(self->conn_btn, &self->style_list_btn, LV_PART_MAIN);
         settings_ui::use_ellipsis_for_button_label(self->conn_btn);
+        lv_obj_set_flex_align(self->conn_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_add_flag(self->conn_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(self->conn_btn, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_move_to_index(self->connected_text, 1);
+        lv_obj_move_to_index(self->conn_btn, 2);
+        lv_obj_set_style_text_font(settings_ui::get_button_label(self->conn_btn), &hosino_chat_font_16, 0);
 
         self->wifi_icon = lv_label_create(self->conn_btn);
         lv_label_set_text(self->wifi_icon, LV_SYMBOL_CLOSE);
-        lv_obj_set_style_text_font(self->wifi_icon, &hosino_font_20, LV_PART_MAIN);
+        lv_obj_set_style_text_font(self->wifi_icon, &lv_font_montserrat_20, LV_PART_MAIN);
         // Available WLAN
         self->available_text = lv_list_add_text(self->list1, "可用网络");
         lv_obj_add_style(self->available_text, &self->style_list_text, LV_PART_MAIN);
@@ -739,17 +781,22 @@ namespace esp_brookesia::apps
             lv_obj_add_style(wifi_btn, &self->style_list_btn, LV_PART_MAIN);
             lv_obj_add_style(wifi_btn, &self->style_list_btn_pressed, LV_STATE_PRESSED);
             settings_ui::use_ellipsis_for_button_label(wifi_btn);
+            lv_obj_set_flex_align(wifi_btn, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_text_font(settings_ui::get_button_label(wifi_btn), &hosino_chat_font_16, 0);
 
             lv_obj_t *icon = lv_image_create(wifi_btn);
-            if (self->ap_info[i].rssi > -25)
+            if (self->ap_info[i].rssi >= -25)
                 lv_img_set_src(icon, &wifi_4);
-            else if ((self->ap_info[i].rssi < -25) && (self->ap_info[i].rssi > -50))  // Medium signal
+            else if (self->ap_info[i].rssi >= -50)
                 // Add button with medium signal icon
                lv_img_set_src(icon, &wifi_3);
-            else if ((self->ap_info[i].rssi < -50) && (self->ap_info[i].rssi > -75))  // Medium signal
+            else if (self->ap_info[i].rssi >= -75)
                 // Add button with weak signal icon
                 lv_img_set_src(icon, &wifi_2);
             else lv_img_set_src(icon, &wifi_1);
+            lv_obj_move_to_index(icon, 0);
+            lv_obj_set_style_image_recolor(icon, lv_color_hex(0xa3b4d2), 0);
+            lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
 
             btn_user_data_t *ud = (btn_user_data_t *)malloc(sizeof(btn_user_data_t));
             if (!ud) {
@@ -764,6 +811,10 @@ namespace esp_brookesia::apps
 
             self->wifi_btns.push_back(wifi_btn);
         }
+        // Keep destructive actions below the scan results, away from the
+        // area where a user's thumb lands while selecting another network.
+        for (auto *action : {self->reconnect_button, self->disconnect_button, self->forget_button})
+            lv_obj_move_to_index(action, -1);
 
         lv_obj_remove_state(self->wlan_switch, LV_STATE_DISABLED);
         lv_obj_remove_state(self->status_btn, LV_STATE_DISABLED);
@@ -852,6 +903,7 @@ namespace esp_brookesia::apps
             if (self->password_title) {
                 lv_obj_add_flag(self->password_title, LV_OBJ_FLAG_HIDDEN);
             }
+            lv_label_set_text(self->label, "正在连接…");
             lv_obj_remove_flag(self->spinner, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_state(self->wlan_switch, LV_STATE_DISABLED);
             lv_obj_add_flag(self->list1, LV_OBJ_FLAG_HIDDEN);

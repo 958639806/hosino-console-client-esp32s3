@@ -19,15 +19,43 @@ static_assert(sizeof(Preferences)==10);
 
 constexpr std::array LandingNames{"推荐", "发现", "我的"};
 constexpr std::array MenuNames{"推荐", "发现", "我的", "搜索", "离线下载", "本机续播", "设置"};
-constexpr std::array ThemeNames{"深夜", "蓝灰", "暖粉"};
+constexpr std::array ThemeNames{"深夜", "蓝灰", "暖粉", "日间"};
 constexpr std::array Palettes{
     BiliThemePalette{0x101218,0x21242e,0xfb7299,0xabb0c0,0xf3f5fa},
     BiliThemePalette{0x111d25,0x233845,0x79cdf0,0xb3c5d2,0xf1f7fb},
     BiliThemePalette{0x21151b,0x3b2630,0xff9bb9,0xd9b5c1,0xfff4f8},
+    BiliThemePalette{0xffffff,0xf4f5f7,0xf65f91,0x777b84,0x18191c},
 };
 static_assert(MenuNames.size()==BiliSmallScreenPrefs::MenuCount);
 static_assert(LandingNames.size()==static_cast<size_t>(BiliLanding::Count));
 static_assert(ThemeNames.size()==static_cast<size_t>(BiliTheme::Count)&&Palettes.size()==ThemeNames.size());
+}
+
+esp_err_t ExperiencePrefs::load() {
+    *this=ExperiencePrefs{};
+    nvs_handle_t h;
+    auto rc=nvs_open(Namespace,NVS_READONLY,&h);
+    if(rc!=ESP_OK)return rc==ESP_ERR_NVS_NOT_FOUND?ESP_OK:rc;
+    uint8_t data[3]{};size_t n=sizeof(data);
+    rc=nvs_get_blob(h,"display_v1",data,&n);
+    nvs_close(h);
+    if(rc!=ESP_OK)return rc==ESP_ERR_NVS_NOT_FOUND?ESP_OK:rc;
+    if(n!=sizeof(data)||data[0]!=1||uint8_t(~data[1])!=data[2])return ESP_ERR_INVALID_ARG;
+    avatars=data[1]&1;hdCovers=data[1]&2;showStats=data[1]&4;previewMessages=data[1]&8;
+    rememberSearch=data[1]&16;rememberProgress=data[1]&32;autoFold=data[1]&64;animate=data[1]&128;
+    return ESP_OK;
+}
+esp_err_t ExperiencePrefs::save() const {
+    nvs_handle_t h;
+    auto rc=nvs_open(Namespace,NVS_READWRITE,&h);
+    if(rc!=ESP_OK)return rc;
+    const uint8_t flags=avatars|(hdCovers<<1)|(showStats<<2)|(previewMessages<<3)|
+        (rememberSearch<<4)|(rememberProgress<<5)|(autoFold<<6)|(animate<<7);
+    const uint8_t data[]={1,flags,uint8_t(~flags)};
+    rc=nvs_set_blob(h,"display_v1",data,sizeof(data));
+    if(rc==ESP_OK)rc=nvs_commit(h);
+    nvs_close(h);
+    return rc;
 }
 
 esp_err_t BiliSmallScreenPrefs::load()
@@ -97,7 +125,7 @@ bool BiliSmallScreenPrefs::moveMenuUp(size_t index)
 void BiliSmallScreenPrefs::reset()
 {
     _landing=BiliLanding::Recommended;
-    _theme=BiliTheme::Night;
+    _theme=BiliTheme::Day;
     _menu=DefaultMenu;
 }
 

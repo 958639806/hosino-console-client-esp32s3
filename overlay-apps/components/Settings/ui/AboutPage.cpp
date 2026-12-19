@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "AboutPage.hpp"
-#include "SettingsUI.hpp"
+#include "SettingsMeters.hpp"
 #include "../Settings.hpp"
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include "esp_app_desc.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
@@ -24,7 +25,69 @@ namespace esp_brookesia::apps {
 namespace {
 lv_obj_t *addValue(lv_obj_t *list, const char *name, const char *value, lv_style_t &style)
 {
-    return settings_ui::add_detail_row(list, name, value, style);
+    auto *row = settings_ui::add_info_row(list, nullptr, name, value, style);
+    return lv_obj_get_child(row, -1);
+}
+
+void drawOrbit(lv_event_t *event)
+{
+    using namespace settings_ui::meters;
+    lv_area_t a;
+    lv_obj_get_coords(static_cast<lv_obj_t *>(lv_event_get_current_target(event)), &a);
+    const int x = a.x2 - 87, y = a.y1 + 75;
+    auto *layer = lv_event_get_layer(event);
+    arc(layer, x, y, 55, 2, 15, 279, 0x739ff7);
+    arc(layer, x, y, 55, 2, 296, 345, 0xabc5ff);
+    arc(layer, x, y, 40, 8, 148, 326, 0x90dfff);
+    arc(layer, x, y, 40, 8, 341, 125, 0xb1a1ff);
+    arc(layer, x, y, 27, 16, 0, 360, 0x5782fb);
+    arc(layer, x, y, 16, 16, 0, 360, 0x5782fb);
+    stroke(layer, x - 62, y + 25, x + 62, y - 25, 3, 0xecf7ff);
+    const int sx = x + 35, sy = y - 43;
+    stroke(layer, sx - 7, sy, sx + 7, sy, 3, 0xf7fcff);
+    stroke(layer, sx, sy - 8, sx, sy + 8, 3, 0xf7fcff);
+    stroke(layer, x - 33, y + 43, x - 32, y + 43, 8, 0xeef9ff);
+}
+
+void deviceBanner(lv_obj_t *list, const char *version)
+{
+    using namespace settings_ui::meters;
+    auto *hero = surface(list, 151, 0x182547);
+    lv_obj_set_style_bg_grad_color(hero, lv_color_hex(0x343f94), 0);
+    lv_obj_set_style_bg_grad_dir(hero, LV_GRAD_DIR_HOR, 0);
+    caption(hero, "星野系统", &hosino_font_18, LV_ALIGN_TOP_LEFT, 23, 21, 0xdce9ff);
+    auto *brand = caption(hero, "HOSINO", &lv_font_montserrat_32, LV_ALIGN_LEFT_MID, 21, -1);
+    lv_obj_set_style_text_letter_space(brand, 3, 0);
+    auto *build = caption(hero, version, &hosino_font_16, LV_ALIGN_BOTTOM_LEFT, 23, -21, 0xc4d6ff);
+    lv_obj_set_width(build, lv_pct(55));
+    lv_label_set_long_mode(build, LV_LABEL_LONG_DOT);
+    lv_obj_add_event_cb(hero, drawOrbit, LV_EVENT_DRAW_MAIN_END, nullptr);
+}
+
+void memoryCard(lv_obj_t *list)
+{
+    using namespace settings_ui::meters;
+    auto *card = surface(list, 96);
+    auto *divider = surface(card, 46, 0x343742);
+    lv_obj_set_width(divider, 1);
+    lv_obj_center(divider);
+    uint32_t flash = 0;
+    const bool haveFlash = esp_flash_get_physical_size(nullptr, &flash) == ESP_OK;
+    for (int i = 0; i < 2; ++i) {
+        const int offset = i ? 112 : -112;
+        const bool valid = i ? esp_psram_is_initialized() : haveFlash;
+        caption(card, i ? "PSRAM 容量" : "Flash 容量", &hosino_font_16,
+                LV_ALIGN_TOP_MID, offset, 15, settings_ui::COLOR_SECONDARY_TEXT);
+        char text[40];
+        if (valid) {
+            const auto bytes = i ? esp_psram_get_size() : flash;
+            std::snprintf(text, sizeof(text), "%.1f MiB", bytes / 1048576.0);
+        }
+        auto *amount = caption(card, valid ? text : i ? "未初始化" : "不可用",
+                               valid ? &lv_font_montserrat_22 : &hosino_font_18,
+                               LV_ALIGN_BOTTOM_MID, offset, -19);
+        lv_obj_set_style_text_color(amount, lv_color_hex(i ? 0xbab8ff : 0x83baff), 0);
+    }
 }
 }
 
@@ -59,9 +122,12 @@ bool AboutPage::run()
     list1 = settings_ui::create_content_list(page_root);
     lv_obj_add_style(list1, &style_list, LV_PART_MAIN);
 
+    const auto *app = esp_app_get_description();
+    deviceBanner(list1, app->version);
+    memoryCard(list1);
     settings_ui::add_section(list1, "设备", style_list_text);
     addValue(list1, "制造商", "Waveshare", style_list_btn);
-    addValue(list1, "型号", "ESP32-S3-Touch-AMOLED-2.16", style_list_btn);
+    settings_ui::add_detail_row(list1, "型号", "ESP32-S3-Touch-AMOLED-2.16", style_list_btn);
     esp_chip_info_t chip = {};
     esp_chip_info(&chip);
     char text[96];
@@ -70,26 +136,12 @@ bool AboutPage::run()
     std::snprintf(text, sizeof(text), "%u 核", static_cast<unsigned>(chip.cores));
     addValue(list1, "CPU 核数", text, style_list_btn);
     cpu_value = addValue(list1, "CPU 频率", "正在读取…", style_list_btn);
-    uint32_t flash_size = 0;
-    if (esp_flash_get_physical_size(nullptr, &flash_size) == ESP_OK) {
-        std::snprintf(text, sizeof(text), "%.1f MiB", flash_size / 1048576.0);
-    } else {
-        std::snprintf(text, sizeof(text), "不可用");
-    }
-    addValue(list1, "Flash 容量", text, style_list_btn);
-    if (esp_psram_is_initialized()) {
-        std::snprintf(text, sizeof(text), "%.1f MiB", esp_psram_get_size() / 1048576.0);
-    } else {
-        std::snprintf(text, sizeof(text), "未初始化");
-    }
-    addValue(list1, "PSRAM 容量", text, style_list_btn);
     std::snprintf(text, sizeof(text), "%d x %d", BSP_LCD_H_RES, BSP_LCD_V_RES);
     addValue(list1, "屏幕分辨率", text, style_list_btn);
 
     settings_ui::add_section(list1, "软件", style_list_text);
-    const auto *app = esp_app_get_description();
-    addValue(list1, "固件版本", app->version, style_list_btn);
-    addValue(list1, "ESP-IDF", esp_get_idf_version(), style_list_btn);
+    settings_ui::add_detail_row(list1, "固件版本", app->version, style_list_btn);
+    settings_ui::add_detail_row(list1, "ESP-IDF", esp_get_idf_version(), style_list_btn);
     std::snprintf(text, sizeof(text), "%u.%u.%u%s", lv_version_major(), lv_version_minor(),
                   lv_version_patch(), lv_version_info());
     addValue(list1, "LVGL", text, style_list_btn);
@@ -103,7 +155,7 @@ bool AboutPage::run()
     addValue(list1, "Brookesia", "版本不可用", style_list_btn);
 #endif
     std::snprintf(text, sizeof(text), "%s %s", app->date, app->time);
-    addValue(list1, "编译时间", text, style_list_btn);
+    settings_ui::add_detail_row(list1, "编译时间", text, style_list_btn);
     uptime_value = addValue(list1, "运行时间", "正在读取…", style_list_btn);
     refreshRuntime();
     refresh_timer = lv_timer_create(refreshTimerCallback, 1000, this);
@@ -150,7 +202,9 @@ void AboutPage::refreshRuntime()
             static_cast<unsigned>(seconds % 60));
     }
     if (cpu_value != nullptr) {
-        lv_label_set_text_fmt(cpu_value, "%d MHz", esp_clk_cpu_freq() / 1000000);
+        char current[24];
+        std::snprintf(current, sizeof(current), "%d MHz", esp_clk_cpu_freq() / 1000000);
+        if (std::strcmp(current, lv_label_get_text(cpu_value))) lv_label_set_text(cpu_value, current);
     }
 }
 

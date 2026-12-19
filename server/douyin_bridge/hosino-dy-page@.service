@@ -1,0 +1,19 @@
+[Unit]
+Description=Read one page in the existing Douyin browser
+[Service]
+User=hosino-douyin-web
+Environment=HOSHINO_DOUYIN_LOCK=/var/lib/hosino-douyin-browser/worker.lock
+Environment=DOUYIN_READER_DIR=/usr/local/lib/hosino-douyin-worker/bridge
+Environment=PYTHONIOENCODING=utf-8
+WorkingDirectory=/usr/local/lib/hosino-watch-dy
+ExecStart=/usr/local/lib/hosino-douyin-worker/venv/bin/python -B page_worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RuntimeMaxSec=40
+MemoryMax=180M
+UMask=0077

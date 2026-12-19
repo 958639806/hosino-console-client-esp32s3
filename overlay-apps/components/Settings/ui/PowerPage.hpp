@@ -29,6 +29,8 @@ private:
 
     lv_obj_t *page_root = nullptr;
     lv_obj_t *list = nullptr;
+    lv_obj_t *gauge = nullptr;
+    int last_percent = -2;
     lv_obj_t *percent_value = nullptr;
     lv_obj_t *charge_value = nullptr;
     lv_obj_t *present_value = nullptr;

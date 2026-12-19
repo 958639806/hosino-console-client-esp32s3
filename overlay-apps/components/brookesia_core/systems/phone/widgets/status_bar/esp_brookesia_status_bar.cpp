@@ -17,6 +17,9 @@
 using namespace std;
 using namespace esp_brookesia::gui;
 
+extern "C" const uint16_t *hosino_home_wallpaper_pixels(void);
+extern "C" const lv_image_dsc_t *hosino_home_icon(const char *name);
+
 namespace esp_brookesia::systems::phone {
 
 StatusBar::StatusBar(base::Context &core, const StatusBar::Data &data, int battery_id, int wifi_id)
@@ -49,6 +52,14 @@ bool StatusBar::begin(lv_obj_t *parent)
     ESP_UTILS_CHECK_FALSE_RETURN(_system_context.registerDateUpdateEventCallback(onDataUpdateEventCallback, this), false,
                                  "Register data update event callback failed");
 
+    // The manager sets the active app *after* constructing/resuming its screen.
+    // Resolve it at refresh start, not while a transition is half-complete.
+    {
+        auto *display = lv_obj_get_display(_main_obj.get());
+        const auto count = lv_display_get_event_count(display);
+        lv_display_add_event_cb(display, onRefreshStart, LV_EVENT_REFR_START, this);
+        _refresh_hook = lv_display_get_event_count(display) > count;
+    }
     return true;
 
 err:
@@ -72,6 +83,10 @@ bool StatusBar::del(void)
         ret = false;
     }
 
+    if (_refresh_hook) {
+        lv_display_remove_event_cb_with_user_data(lv_obj_get_display(_main_obj.get()), onRefreshStart, this);
+        _refresh_hook = false;
+    }
     if (!delMain()) {
         ESP_UTILS_LOGE("Delete main failed");
         ret = false;
@@ -88,6 +103,15 @@ bool StatusBar::del(void)
     _id_icon_map.clear();
 
     return ret;
+}
+
+void StatusBar::setHomeBackdrop(bool visible)
+{
+    const bool transparent = visible && hosino_home_wallpaper_pixels() &&
+        _data.main.size.width == 480 && _data.main.size.height == 48;
+    if (_home_backdrop == transparent || !_main_obj) return;
+    _home_backdrop = transparent;
+    lv_obj_set_style_bg_opa(_main_obj.get(), transparent ? LV_OPA_TRANSP : _data.main.background_color.opacity, 0);
 }
 
 bool StatusBar::setVisualMode(StatusBar::VisualMode mode) const
@@ -114,13 +138,26 @@ bool StatusBar::addIcon(const StatusBarIcon::Data &data, uint8_t area_index, int
     ESP_UTILS_LOGD("Add icon(%d) in area(%d)", id, area_index);
     ESP_UTILS_CHECK_FALSE_RETURN(checkMainInitialized(), false, "Not initialized");
 
-    shared_ptr<StatusBarIcon> icon = make_shared<StatusBarIcon>(data);
+    const lv_image_dsc_t *tile = nullptr;
+    auto drawing = StatusBarIcon::Drawing::Image;
+    if (id == _battery_id && data.size.width >= 32 && data.size.height >= 18) {
+        drawing = StatusBarIcon::Drawing::Battery;
+    } else if (id == _wifi_id && data.size.width >= 28 && data.size.height >= 22) {
+        drawing = StatusBarIcon::Drawing::Radio;
+    } else if (data.icon.image_num == 1) {
+        const auto *app = _system_context.getManager().getInstalledApp(id);
+        if (app && app->getLauncherIcon().resource == data.icon.images[0].resource) {
+            tile = hosino_home_icon(app->getName());
+        }
+    }
+    shared_ptr<StatusBarIcon> icon = make_shared<StatusBarIcon>(data, drawing, tile);
     ESP_UTILS_CHECK_NULL_RETURN(icon, false, "Alloc icon failed");
 
     ESP_UTILS_CHECK_FALSE_RETURN(icon->begin(_system_context, _area_objs[area_index].get()), false, "Init icon failed");
 
     auto ret = _id_icon_map.insert(pair <int, shared_ptr<StatusBarIcon>> (id, icon));
     ESP_UTILS_CHECK_FALSE_RETURN(ret.second, false, "Insert icon failed");
+    _visible_app_id = -2;
 
     return true;
 }
@@ -312,6 +349,7 @@ bool StatusBar::beginMain(lv_obj_t *parent)
     /* Save objects */
     _main_obj = main_obj;
     _area_objs = area_objs;
+    setHomeBackdrop(true);
 
     /* Update */
     ESP_UTILS_CHECK_FALSE_GOTO(updateMainByNewData(), err, "Update main failed");
@@ -334,7 +372,7 @@ bool StatusBar::updateMainByNewData(void)
     lv_obj_set_style_text_color(_main_obj.get(), lv_color_hex(_data.main.text_color.color), 0);
     lv_obj_set_style_text_opa(_main_obj.get(), _data.main.text_color.opacity, 0);
     lv_obj_set_style_bg_color(_main_obj.get(), lv_color_hex(_data.main.background_color.color), 0);
-    lv_obj_set_style_bg_opa(_main_obj.get(), _data.main.background_color.opacity, 0);
+    lv_obj_set_style_bg_opa(_main_obj.get(), _home_backdrop ? LV_OPA_TRANSP : _data.main.background_color.opacity, 0);
 
     lv_flex_align_t main_align = LV_FLEX_ALIGN_START;
     for (size_t i = 0; i < _area_objs.size(); i++) {
@@ -421,7 +459,7 @@ bool StatusBar::updateBatteryByNewData(void)
         // Keep enough space for every percentage, including 100%, so changing
         // digits does not move the adjacent Wi-Fi and battery icons.
         lv_point_t label_size;
-        lv_text_get_size(&label_size, "100%", lv_obj_get_style_text_font(_battery_label.get(), LV_PART_MAIN),
+        lv_text_get_size(&label_size, "888%", lv_obj_get_style_text_font(_battery_label.get(), LV_PART_MAIN),
                          0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         lv_obj_set_width(_battery_label.get(), label_size.x);
         if (_is_battery_lable_out_of_area) {
@@ -477,6 +515,8 @@ bool StatusBar::setBatteryPercent(bool charge_flag, int percent) const
     }
 
     if (_data.flags.enable_battery_icon) {
+        const auto entry = _id_icon_map.find(_battery_id);
+        if (entry != _id_icon_map.end()) entry->second->setBatteryLevel(valid_percent ? percent : -1);
         if (!valid_percent) {
             // No known level: keep --% visible and do not invent an icon level.
             _battery_state = -1;
@@ -727,6 +767,21 @@ bool StatusBar::setClock(int hour, int minute) const
     return true;
 }
 
+void StatusBar::onRefreshStart(lv_event_t *event)
+{
+    auto *bar = static_cast<StatusBar *>(lv_event_get_user_data(event));
+    auto &context = bar->_system_context;
+    auto *app = context.getManager().getActiveApp();
+    const bool has_app = app && bar->checkVisible() && context.getDisplay().checkCoreInitialized() &&
+                         lv_display_get_screen_active(context.getDisplayDevice()) != context.getDisplay().getMainScreen();
+    const int active = has_app ? app->getId() : -1;
+    if (active == bar->_visible_app_id) return;
+    bar->_visible_app_id = active;
+    for (auto &entry : bar->_id_icon_map) {
+        entry.second->setForeground(entry.first == active);
+    }
+}
+
 void StatusBar::onDataUpdateEventCallback(lv_event_t *event)
 {
     StatusBar *status_bar = nullptr;
@@ -738,6 +793,7 @@ void StatusBar::onDataUpdateEventCallback(lv_event_t *event)
     ESP_UTILS_CHECK_NULL_EXIT(status_bar, "Invalid status bar object");
 
     // Main
+    status_bar->_visible_app_id = -2;
     ESP_UTILS_CHECK_FALSE_EXIT(status_bar->updateMainByNewData(), "Update main object style failed");
     for (auto &icon : status_bar->_id_icon_map) {
         if (!icon.second->updateByNewData()) {

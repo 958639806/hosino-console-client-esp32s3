@@ -1,0 +1,11 @@
+# Local installations and per-user player data
+/hongguo-web/
+/watch-player/
+/player-codecs/
+/hongguo-mobile
+/hongguo-mobile.exe
+**/player-work/
+**/mobile/profile.json
+**/hg-web/
+**/media/
+**/theatre.db*

@@ -1,0 +1,23 @@
+[Unit]
+Description=Short video service for the paired ESP32
+After=network-online.target hosino-dy-page.socket
+Requires=hosino-dy-page.socket
+[Service]
+User=hosino
+WorkingDirectory=/usr/local/lib/hosino-watch-dy
+ExecStart=/usr/bin/python3 -B bridge.py --token-file /etc/hosino/media-token --state /var/lib/hosino-watch-dy --ffmpeg /opt/hosino-media/bin/ffmpeg --ffprobe /opt/hosino-media/bin/ffprobe
+StateDirectory=hosino-watch-dy
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+MemoryMax=230M
+CPUQuota=100%
+Nice=5
+UMask=0077
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=8
+[Install]
+WantedBy=multi-user.target

@@ -33,6 +33,8 @@ private:
     lv_obj_t *scan_button = nullptr;
     lv_obj_t *scan_label = nullptr;
     lv_obj_t *status_label = nullptr;
+    lv_obj_t *nearby_label = nullptr;
+    lv_obj_t *notice = nullptr;
     lv_timer_t *timer = nullptr;
     lv_obj_t *device_rows[BLE_SETTINGS_MAX_DEVICES] = {};
     lv_obj_t *device_names[BLE_SETTINGS_MAX_DEVICES] = {};

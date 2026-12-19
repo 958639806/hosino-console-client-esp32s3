@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <new>
 #include "bsp/display.h"
 #include "esp_heap_caps.h"
@@ -128,6 +129,15 @@ struct BiliBili::FitBuffer {
     uint8_t *pixels;
     size_t capacity;
 };
+#include "BiliFeed.inc"
+#include "BiliMotion.inc"
+#include "BiliMine.inc"
+#include "BiliDetail.inc"
+#include "BiliInline.inc"
+#include "BiliPreferences.inc"
+#include "BiliDirect.inc"
+#include "BiliDirectActions.inc"
+
 BiliBili *BiliBili::requestInstance(bool status,bool navigation) {
     if(!_instance) _instance=new(std::nothrow) BiliBili(status,navigation);
     return _instance;
@@ -136,7 +146,7 @@ BiliBili::BiliBili(bool status,bool navigation):App("哔哩哔哩",&bili_icon,tr
 BiliBili::~BiliBili() {
     close();
     if(_watchPrefs) { _watchPrefs->~BiliWatchPrefs(); heap_caps_free(_watchPrefs); }
-    heap_caps_free(_model);
+    if(_model){_model->~Model();heap_caps_free(_model);_model=nullptr;}
 }
 void BiliBili::setMediaHooks(const BiliMediaHooks &hooks) { if(!_worker||_worker->done.load()) _hooks=hooks; }
 bool BiliBili::init() { return true; }
@@ -161,6 +171,12 @@ bool BiliBili::ensureWorker() {
     return static_cast<bool>(_worker);
 }
 bool BiliBili::run() {
+    resetInline();resetBiliDetailWidgets();
+    _headerDy=_feedTarget=_dragOffset=_entryShift=0;_indicatorStart=-1;
+    _dragLive=_dragVertical=false;_topbarScroll.reset();
+    _cardActions=nullptr;_menuIndex=-1;_pendingChannel=-1;_retouch=false;
+    _quickBase=nullptr;_feedTransition=false;_neighborBuilt=-1;
+    _detailLayoutBvid[0]=0; _detailBookmarkDirty=false;
     resetPlayerCommands(0);
     _vodSaveSerial=0;
     _foreground=true; _view=View::Home; _revision=0; _rebuild=true; _page=1; _loaded=false; _waitingFor=0;
@@ -170,6 +186,8 @@ bool BiliBili::run() {
     _requestedVolume=_pendingBrightness=_pendingVolume=_lastBrightness=-1;
     _volumeSerial=0; _rotation=0; _videoScale=HOSINO_VIDEO_FIT; _levelNext=lv_tick_get();
     (void)_smallScreen.load();
+    (void)_experience.load();
+    _dm=DirectUI{};
     _palette=bili::BiliSmallScreenPrefs::palette(_smallScreen.theme());
     if(_smallScreen.landing()==bili::BiliLanding::Discover) _view=View::Discover;
     else if(_smallScreen.landing()==bili::BiliLanding::Profile) _view=View::Profile;
@@ -184,10 +202,10 @@ bool BiliBili::run() {
     lv_obj_remove_flag(screen,LV_OBJ_FLAG_SCROLLABLE);
     const auto &area=getVisualArea();
     _playerWidth=lv_area_get_width(&area);
-    _width=std::max(1,_playerWidth-56);
-    _height=std::max(1,static_cast<int>(lv_area_get_height(&area))-40);
+    _width=std::max(1,_playerWidth-24);
+    _height=std::max(1,static_cast<int>(lv_area_get_height(&area))-16);
     _root=lv_obj_create(screen); lv_obj_remove_style_all(_root);
-    lv_obj_set_pos(_root,28,8); lv_obj_set_size(_root,_width,_height);
+    lv_obj_set_pos(_root,12,0); lv_obj_set_size(_root,_width,_height);
     lv_obj_remove_flag(_root,LV_OBJ_FLAG_SCROLLABLE);
     if(!ensureWorker()) copyText(_noticeText,sizeof(_noticeText),"应用内存不足，或上次播放仍在退出");
     else _worker->foreground.store(true);
@@ -201,6 +219,12 @@ bool BiliBili::run() {
     return _timer!=nullptr;
 }
 bool BiliBili::pause() {
+    if(_view==View::DirectCompose&&_edit)copyText(_dm.draft,sizeof(_dm.draft),lv_textarea_get_text(_edit));
+    if(_dm.pending){_dm.pending=0;markDirectLock(true);}
+    pauseInline();stopFeedMotion();clearBiliSeed();_pendingChannel=-1;_retouch=false;
+    for(auto &p:_recentFeed)p=FeedPreview{};
+    _quickBase=nullptr;
+    _dragLive=false; _dragOffset=0; _entryShift=0; _indicatorStart=-1;
     _vodSaveSerial=0;
     if(_foreground&&playbackPage()) recordProgress(false);
     if(_view==View::Search&&_edit) copyText(_query,sizeof(_query),lv_textarea_get_text(_edit));
@@ -238,13 +262,15 @@ bool BiliBili::resume() {
     }
     if(_buttonTimer) { hosino_buttons_set_active(true); lv_timer_resume(_buttonTimer); }
     _rebuild=true;
-    if(_view==View::Home||_view==View::Profile) refresh();
+    if(_view==View::Home||_view==View::Profile||_view==View::Inbox||_view==View::Conversation) refresh();
     if(_timer) { lv_timer_resume(_timer); lv_timer_ready(_timer); }
     return true;
 }
 bool BiliBili::close() {
     pause();
     if(_worker) { _worker->stop.store(true); _worker->frames.store(false); }
+    _dm=DirectUI{};
+    if(_model)_model->direct.reset();
     // Brookesia owns and deletes timers created in run().
     _timer=_buttonTimer=nullptr; _root=_body=_notice=_canvas=_edit=_tokenEdit=_keyboard=_ime=nullptr;
     _time=_progress=_playLabel=_playerControls=nullptr;
@@ -254,6 +280,7 @@ bool BiliBili::close() {
     return true;
 }
 bool BiliBili::back() {
+    if(_cardActions){dismissCardActions();return true;}
     if(_view==View::Home&&!_trailSize) return notifyCoreClosed();
     action(Action::Back,0); return true;
 }
@@ -275,6 +302,9 @@ void BiliBili::detachCanvas() {
     }
 }
 void BiliBili::detachCovers() {
+    rememberFolderPreviews();
+    detachAvatars();
+    releaseOverlay();
     _coverDemand=-1;
     if(_worker&&_worker->covers) _worker->covers->disable();
     for(unsigned i=0;i<CoverRows;++i) {
@@ -282,48 +312,61 @@ void BiliBili::detachCovers() {
         // No LVGL object may still reference these pixels when the last lease
         // is dropped. The worker only ever replaces unpinned cache entries.
         _coverImages[i].reset();
+        clearFitCover(i);_coverFitWidth[i]=0;
         _coverCards[i]=_coverCanvases[i]=_coverHints[i]=nullptr;
     }
 }
 void BiliBili::coverUi() {
-    if(!_worker||!_worker->covers) return;
+    if(!_worker||!_worker->covers||_feedTransition||_view!=_presentedView||_quickBase)return;
+    const bool high=_view==View::Home&&_experience.hdCovers;
+    _worker->covers->preferFeed(high);
     const bool extra=_view==View::Extra||_view==View::ExtraImage;
-    const bool list=_view==_presentedView&&(isVideoList(_view)||extra);
-    if(!list||!_body||!_model||_waitingFor) {
+    const bool detail=_view==View::Detail||_view==View::Comments;
+    const bool list=_view==_presentedView&&(isVideoList(_view)||extra||detail);
+    if((!list&&!_portraitCount)||!_body||!_model||_waitingFor) {
         if(_coverDemand>=0) _worker->covers->disable();
         _coverDemand=-1;
         return;
     }
     static_assert(bili::CoverImage::Width==BILI_COVER_WIDTH&&bili::CoverImage::Height==BILI_COVER_HEIGHT);
-    const char *wanted[6]{};
-    unsigned count=0;
-    int demand=0;
+    const char *wanted[bili::CoverStore::VisibleLimit]{},*faces[bili::CoverStore::AvatarLimit]{};
+    unsigned count=0,faceCount=0;
+    int demand=updateAvatars(faces,faceCount);
     lv_area_t body;lv_obj_get_coords(_body,&body);
-    for(unsigned i=0;i<CoverRows;++i) {
+    for(unsigned i=0;list&&i<CoverRows;++i) {
         if(!_coverCanvases[i]) continue;
         lv_area_t card;lv_obj_get_coords(_coverCards[i],&card);
-        const char *url=extra?extraCover(i):i<_model->count?_model->rows[i].video.cover:"";
-        const bool visible=bili_cover_row_visible(&card,&body);
+        const char *url=detail?(i==0&&!strcmp(_detailBvid,_model->selected.bvid)?_model->selected.cover:""):
+                        extra?extraCover(i):i<_model->count?_model->rows[i].video.cover:"";
+        const bool visible=detail||bili_cover_row_visible(&card,&body);
+        if(detail&&i==0&&_coverImages[0]&&!url[0]&&!strcmp(_detailSeedBvid,_detailBvid))continue;
         if(!visible||!url[0]) {
             if(_coverImages[i]) {
                 bili_cover_canvas_set(_coverCanvases[i],nullptr,&_placeholder);
-                _coverImages[i].reset();
+                _coverImages[i].reset();clearFitCover(i);
                 lv_obj_remove_flag(_coverHints[i],LV_OBJ_FLAG_HIDDEN);
             }
             continue;
         }
         if(count<6) { wanted[count++]=url; demand|=1<<i; }
         // The thumbnail is immutable for the lifetime of this row.
-        if(_coverImages[i]) continue;
+        if(_coverImages[i]&&(!high||_coverImages[i]->feed))continue;
         auto image=_worker->covers->copy(url);
         if(image&&image!=_coverImages[i]) {
             // Keep the old lease until after the canvas has the new pixels.
-            bili_cover_canvas_set(_coverCanvases[i],image->pixels,&_placeholder);
+            if(_coverFitWidth[i]==224&&image->feed&&high){
+                lv_image_set_scale(_coverCanvases[i],LV_SCALE_NONE);
+                lv_canvas_set_buffer(_coverCanvases[i],const_cast<uint8_t *>(image->feed),224,126,LV_COLOR_FORMAT_RGB565);
+                lv_obj_set_size(_coverCanvases[i],224,126);
+                lv_obj_remove_flag(_coverCanvases[i],LV_OBJ_FLAG_HIDDEN);
+                clearFitCover(i);
+            }else fitCover(i,image->pixels);
             _coverImages[i]=std::move(image);
             lv_obj_add_flag(_coverHints[i],LV_OBJ_FLAG_HIDDEN);
+            if(detail&&i==0) detailCoverReady();
         }
     }
-    if(demand!=_coverDemand && _worker->covers->desired(wanted,count)) _coverDemand=demand;
+    if(demand!=_coverDemand && _worker->covers->desired(wanted,count,faces,faceCount)) _coverDemand=demand;
 }
 bool BiliBili::send(bili::Command &cmd) {
     cmd.serial=++_nextSerial;
@@ -331,7 +374,7 @@ bool BiliBili::send(bili::Command &cmd) {
     if(cmd.op==bili::Op::Play||cmd.op==bili::Op::OfflinePlay||cmd.op==bili::Op::PlayLive)
         resetPlayerCommands(cmd.serial);
     if(cmd.op==bili::Op::Stop) resetPlayerCommands(0);
-    if(bili::isVideoPage(cmd.op)||cmd.op==bili::Op::Detail||cmd.op==bili::Op::Me||cmd.op==bili::Op::Folders||
+    if(cmd.op==bili::Op::DirectList||cmd.op==bili::Op::DirectHistory||bili::isVideoPage(cmd.op)||cmd.op==bili::Op::Detail||cmd.op==bili::Op::Me||cmd.op==bili::Op::Folders||
        cmd.op==bili::Op::Qr||cmd.op==bili::Op::Logout||cmd.op==bili::Op::Comments||cmd.op==bili::Op::CommentReplies||cmd.op==bili::Op::Author||
        cmd.op==bili::Op::HotSearch||cmd.op==bili::Op::AnimeSchedule||cmd.op==bili::Op::Extra||cmd.op==bili::Op::OfflineList) {
         _waitingFor=cmd.serial; _rebuild=true;
@@ -349,9 +392,11 @@ void BiliBili::showNotice(const char *message) {
 }
 void BiliBili::sizeBrowseBody() {
     if(!_body||_presentedView==View::Player) return;
-    const bool tabs=_presentedView==View::Home||_presentedView==View::Discover||_presentedView==View::Profile;
-    const int top=_compactBody?40:46;
-    const int bottom=(tabs?50:4)+(_noticeText[0]?26:0);
+    if(_presentedView==View::Detail||_presentedView==View::Comments){sizeBiliDetail();return;}
+    const bool tabs=hasDock();
+    const int top=_feedHeader?HeaderRow+TabsRow-_headerDy:
+        (_presentedView==View::Profile||_presentedView==View::Quick)?0:_compactBody?40:46;
+    const int bottom=(tabs?DockHeight:_presentedView==View::Conversation?55:0)+(_noticeText[0]?26:0);
     lv_obj_set_y(_body,top);
     lv_obj_set_height(_body,std::max(1,_height-top-bottom));
 }
@@ -368,9 +413,11 @@ lv_obj_t *BiliBili::button(lv_obj_t *parent,const char *message,int x,int y,int 
     lv_obj_set_style_border_width(object,0,0); lv_obj_set_style_pad_all(object,6,0);
     lv_obj_set_style_shadow_width(object,0,0);
     lv_obj_set_user_data(object,reinterpret_cast<void *>((static_cast<uintptr_t>(a)<<16)|(static_cast<uint16_t>(value))));
+    if(isDirectView()||_view==View::Preferences||_view==View::InteractionConfirm||
+       _view==View::CommentComposer||_view==View::ActivityComposer||a==Action::DirectAuthor)
+        lv_obj_add_event_cb(object,directTouch,static_cast<lv_event_code_t>(LV_EVENT_ALL|LV_EVENT_PREPROCESS),this);
     lv_obj_add_event_cb(object,event,LV_EVENT_CLICKED,this);
-    if(parent==_body&&(_view==View::Home||_view==View::Discover||_view==View::Profile))
-        for(const auto code:{LV_EVENT_PRESSED,LV_EVENT_RELEASED,LV_EVENT_PRESS_LOST}) lv_obj_add_event_cb(object,pageTouch,code,this);
+    if(parent==_body&&hasDock()) bindSwipe(object);
     if(!message) return object;
     auto *title=label(object,message,0,0,width-12); lv_label_set_long_mode(title,LV_LABEL_LONG_MODE_DOTS);
     if(accent) lv_obj_set_style_text_color(title,lv_color_hex(_palette.background),0);
@@ -414,6 +461,7 @@ void BiliBili::event(lv_event_t *e) {
     auto *self=static_cast<BiliBili *>(lv_event_get_user_data(e));
     if(!self||!self->_foreground) return;
     if(self->_suppressPageClick) { self->_suppressPageClick=false; return; }
+    if(self->_feedTransition||self->_view!=self->_presentedView)return;
     auto *target=static_cast<lv_obj_t *>(lv_event_get_target(e));
     if(self->_presentedView==View::Player&&self->_playerControls) {
         self->_chromeUntil=lv_tick_get()+PlayerMenuMs;
@@ -424,27 +472,62 @@ void BiliBili::event(lv_event_t *e) {
 }
 void BiliBili::pageTouch(lv_event_t *event) {
     auto *self=static_cast<BiliBili *>(lv_event_get_user_data(event));
-    if(!self||!self->_foreground) return;
+    if(!self||!self->_foreground)return;
     const auto code=lv_event_get_code(event);
-    if(code==LV_EVENT_PRESS_LOST) { self->_pageSwipe.cancel(); return; }
-    auto *input=lv_event_get_indev(event);
-    if(!input) return;
-    lv_point_t point{}; lv_indev_get_point(input,&point);
-    if(code==LV_EVENT_PRESSED) {
-        self->_suppressPageClick=false;
-        auto *display=lv_obj_get_display(self->_root);
-        self->_pageSwipe.begin(point.x,point.y,lv_display_get_horizontal_resolution(display),lv_display_get_vertical_resolution(display));
+    // Another flick can start on either of the two moving layers. Preserve
+    // the touch target until release, then consume the new direction in tick.
+    if(self->_feedTransition||self->_view!=self->_presentedView||self->_retouch){
+        if(code==LV_EVENT_PRESS_LOST){ self->_retouch=false;return; }
+        auto *input=lv_event_get_indev(event);
+        if(!input||self->feedChannel()<0)return;
+        lv_point_t p{};lv_indev_get_point(input,&p);
+        if(code==LV_EVENT_PRESSED){
+            self->_retouch=true;self->_dragX=p.x;self->_dragY=p.y;
+            self->_suppressPageClick=true;
+        }else if(code==LV_EVENT_RELEASED&&self->_retouch){
+            self->_retouch=false;
+            const int dx=p.x-self->_dragX,dy=p.y-self->_dragY;
+            if(std::abs(dx)>=54&&std::abs(dx)*2>=std::abs(dy)*3){
+                const int to=self->feedChannel()+(dx<0?1:-1);
+                if(to>=0&&to<Channels)self->_pendingChannel=to;
+                if(self->_timer)lv_timer_ready(self->_timer);
+            }
+        }
         return;
     }
-    const auto action=self->_pageSwipe.end(point.x,point.y);
+    if(code==LV_EVENT_PRESS_LOST){
+        self->_pageSwipe.cancel();self->finishDrag(true);self->_suppressPageClick=true;return;
+    }
+    auto *input=lv_event_get_indev(event);if(!input)return;
+    lv_point_t p{};lv_indev_get_point(input,&p);
+    if(code==LV_EVENT_PRESSED){
+        self->_suppressPageClick=false;self->_dragVertical=false;
+        self->_dragX=p.x;self->_dragY=p.y;self->_dragOffset=0;
+        self->_dragLive=false;self->_dragNeighbor=-1;
+        auto *disp=lv_obj_get_display(self->_root);
+        self->_pageSwipe.begin(p.x,p.y,lv_display_get_horizontal_resolution(disp),lv_display_get_vertical_resolution(disp));
+        return;
+    }
+    const int dx=p.x-self->_dragX,dy=p.y-self->_dragY;
+    const int ax=std::abs(dx),ay=std::abs(dy);
+    if(!self->_dragLive&&ay>=10&&ay>ax)self->_dragVertical=true;
+    if(!self->_dragVertical&&self->_feedHeader&&ax>=12&&ax*2>=ay*3&&
+       !(self->_dragX<46&&dx>0)){
+        if(!self->_dragLive){
+            hosino_ui_motion_stop(self->_body);hosino_ui_motion_stop(self->_feedMark);
+            self->_dragLive=true;
+        }
+        self->_suppressPageClick=true;self->previewDrag(dx);
+    }else if(self->_dragLive)self->previewDrag(dx);
+    if(code!=LV_EVENT_RELEASED)return;
+    const auto action=self->_pageSwipe.end(p.x,p.y);
+    if(self->_dragLive){self->finishDrag(ay>ax||self->_dragVertical);return;}
     using Swipe=bili::BiliPageSwipeAction;
-    if(action==Swipe::None) return;
+    if(action==Swipe::None||self->_dragVertical)return;
     self->_suppressPageClick=true;
-    if(action==Swipe::OpenMenu) { self->open(View::WearMenu); return; }
-    const auto current=self->_view;
-    const View tabs[]={View::Home,View::Discover,View::Profile};
-    const int index=current==View::Home?0:current==View::Discover?1:2;
-    self->selectTab(tabs[(index+(action==Swipe::NextTab?1:2))%3]);
+    if(action==Swipe::OpenMenu){self->open(View::WearMenu);return;}
+    if(self->feedChannel()>=0)self->switchFeed(self->feedChannel()+(action==Swipe::NextTab?1:-1));
+    else if(action==Swipe::PreviousTab)self->action(Action::Back,0);
 }
 void BiliBili::playerTouch(lv_event_t *e) {
     auto *self=static_cast<BiliBili *>(lv_event_get_user_data(e));
@@ -619,6 +702,19 @@ void BiliBili::tick(lv_timer_t *timer) {
     auto *self=static_cast<BiliBili *>(lv_timer_get_user_data(timer));
     if(!self||!self->_foreground) return;
     if(!self->_worker||self->_worker->stop.load()) self->ensureWorker();
+    if(self->inlineTick())return;
+    if(self->_pendingChannel>=0&&!pointerBusy()){
+        const int next=self->_pendingChannel;self->_pendingChannel=-1;
+        if(self->feedChannel()>=0&&self->_body&&self->_feedHeader){
+            self->stopFeedMotion();
+            self->_suppressPageClick=false;self->_dragOffset=0;
+            self->switchFeed(next);
+        }
+    }
+    if(self->_feedTransition) {
+        if(lv_tick_elaps(self->_motionAt)<280)return;
+        self->stopFeedMotion();
+    }
     if(self->_view==View::Player && self->_presentedView==View::Player) {
         self->presentPendingFrame();
         if(lv_tick_elaps(self->_lastPlayerUi)<50) return;
@@ -631,7 +727,10 @@ void BiliBili::tick(lv_timer_t *timer) {
     const auto oldMedia=self->_model?self->_model->media_state:HOSINO_MEDIA_IDLE;
     char previousModelError[sizeof(self->_noticeText)]{};
     if(self->_model) copyText(previousModelError,sizeof(previousModelError),self->_model->error);
-    const bool pressed=presentationBusy(self->_body);
+    // An incoming comment snapshot must not delete the tab's animation
+    // between release and the final navigation callback.
+    const bool pressed=presentationBusy(self->_body)||
+                       (self->_detailSettling&&self->_view==self->_presentedView);
     /* Buttons carry row indices into the PRESENTED model. Keep the model and
      * its widgets together until release; merely delaying lv_obj_clean would
      * let an old visible card select a new row at that index. Player has no
@@ -645,6 +744,7 @@ void BiliBili::tick(lv_timer_t *timer) {
             if(self->_autoNextPart&&(!self->_sleepMinutes||!reached(lv_tick_get(),self->_sleepUntil))) self->playFollowingPart();
         }
         if(self->_waitingFor&&m.completed_serial>=self->_waitingFor) { self->_waitingFor=0; self->_rebuild=true; }
+        self->directSnapshot();
         if(self->_vodSaveSerial&&m.completed_serial>=self->_vodSaveSerial) {
             self->_vodSaveSerial=0;
             if(self->_view==View::Options) {
@@ -669,6 +769,10 @@ void BiliBili::tick(lv_timer_t *timer) {
             }
         }
         if(m.revision!=self->_revision) {
+            if(self->_previewOwner!=m.mid){
+                for(auto &cached:self->_recentFeed)cached=FeedPreview{};
+                self->_previewOwner=m.mid;
+            }
             self->_revision=m.revision;
             if(self->_view==View::OfflineOptions&&oldOfflineSupport!=m.offline_support) self->_rebuild=true;
             if(self->_view==View::Options&&(oldVod!=m.vod||oldVodSupport!=m.vod_support||oldShowsVod!=self->showsVodOptions())) {
@@ -680,7 +784,7 @@ void BiliBili::tick(lv_timer_t *timer) {
             if(!m.busy) {
                 if(self->_view!=View::Player&&self->_view!=View::Options&&self->_view!=View::OfflineOptions&&self->_view!=View::DanmakuOptions&&
                    self->_view!=View::Settings&&self->_view!=View::Search&&self->_view!=View::ExtraSearch&&
-                   self->_view!=View::CommentComposer&&self->_view!=View::ActivityComposer) {
+                   self->_view!=View::CommentComposer&&self->_view!=View::ActivityComposer&&self->_view!=View::DirectCompose) {
                     // A completed QR poll updates only its status. Preserve the QR
                     // and touch targets until the login state actually changes.
                     if(self->_view==View::Login&&m.account==bili::AccountState::SignedIn) {
@@ -705,7 +809,12 @@ void BiliBili::tick(lv_timer_t *timer) {
             if(self->send(cmd)) self->_qrNext=lv_tick_get()+3000;
         }
     }
-    if(self->_rebuild&&mayRebuild(pressed)) self->render();
+    if(self->_rebuild&&mayRebuild(pressed)) {
+        self->render();
+        // A second flick can arrive after a rebuild but before LVGL's next
+        // display refresh. Commit the new hit rectangles during that gap.
+        if(self->_feedHeader&&self->_root)lv_obj_update_layout(self->_root);
+    }
     self->coverUi();
     if(self->_sleepMinutes&&reached(lv_tick_get(),self->_sleepUntil)&&self->_model) {
         if((!self->_model->playing&&self->_model->media_state!=HOSINO_MEDIA_OPENING)||self->_model->paused) {
@@ -723,7 +832,19 @@ void BiliBili::tick(lv_timer_t *timer) {
     self->applyPlayerLevel(lv_tick_get());
     if(self->_view==View::Player) self->playerUi();
     self->updateSpeech();
-    if(self->_headerTitle&&self->_body&&isVideoList(self->_view)) {
+    if(self->_view==View::Conversation&&self->_presentedView==View::Conversation&&
+       self->_page==1&&!self->_waitingFor&&!self->_dm.pending&&!self->_dm.uncertain&&
+       self->_worker&&self->_body&&!pressed&&!self->_model->busy&&self->directCurrent()&&
+       reached(lv_tick_get(),self->_directRefreshAt)&&lv_obj_get_scroll_bottom(self->_body)<=8) {
+        // Stay on the last message while reading new arrivals. Do not poll
+        // older pages, the editor, hidden apps or a thread being scrolled.
+        self->_directRefreshAt=lv_tick_get()+16000;
+        bili::Command poll;poll.op=bili::Op::DirectHistory;poll.value=-99;
+        poll.author_mid=self->_dm.peer;poll.folder=self->_dm.owner;poll.serial=++self->_nextSerial;
+        if(self->_worker->submit(poll))self->_dm.bottom=true;
+    }
+    if(self->_feedHeader) self->syncFeedTop();
+    else if(self->_headerTitle&&self->_body&&isVideoList(self->_view)) {
         const auto compact=self->_topbarScroll.update(lv_obj_get_scroll_y(self->_body));
         if(compact!=self->_compactBody) {
             self->_compactBody=compact;
@@ -738,6 +859,7 @@ void BiliBili::pollKeys(lv_timer_t *timer) {
     hosino_button_event_t event;
     if(pointerBusy()||!hosino_buttons_take_event(&event)) return;
     if(self->_view!=self->_presentedView) return;
+    if(self->inlineKey(event.button))return;
     if(self->_view==View::Player) {
         self->_playerTapPending=false;
         switch(event.button) {
@@ -754,11 +876,11 @@ void BiliBili::pollKeys(lv_timer_t *timer) {
         self->showNotice(notice);
         return;
     }
-    if(self->_view==View::CommentComposer&&self->_shortcuts.action(event.button)!=bili::BiliKeyAction::Back) return;
+    if((self->_view==View::CommentComposer||self->isDirectView())&&self->_shortcuts.action(event.button)!=bili::BiliKeyAction::Back) return;
     switch(self->_shortcuts.action(event.button)) {
         case bili::BiliKeyAction::Back: self->back(); break;
         case bili::BiliKeyAction::PlayPause:
-            if(self->_view==View::Detail) self->action(Action::Play,0);
+            if(self->_view==View::Detail||self->_view==View::Comments) self->action(Action::Play,0);
             else if(self->_view==View::OfflineItem) self->action(Action::OfflinePlay,0);
             else self->showNotice("请先选择要播放的视频");
             break;
@@ -785,14 +907,15 @@ bool BiliBili::allowsPageSlide(View view) {
     switch(view) {
         case View::Player: case View::Options: case View::OfflineOptions: case View::DanmakuOptions: case View::OfflineProgress:
         case View::Settings: case View::Search: case View::ExtraSearch:
-        case View::CommentComposer: case View::ActivityComposer:
+        case View::CommentComposer: case View::ActivityComposer: case View::DirectCompose:
             return false;
         default:
             return true;
     }
 }
 void BiliBili::navigate(View view,int slideDirection) {
-    _pageSlide=allowsPageSlide(_view)&&allowsPageSlide(view)&&!playbackPage()?slideDirection:0;
+    if(isDirectView()&&_view!=view)showNotice("");
+    _pageSlide=_experience.animate&&allowsPageSlide(_view)&&allowsPageSlide(view)&&!playbackPage()?slideDirection:0;
     if(_view==View::Player&&view!=View::Options) detachCanvas();
     if(_view==View::Player&&view!=View::Player) {
         _playerTapPending=false;
@@ -801,9 +924,9 @@ void BiliBili::navigate(View view,int slideDirection) {
         hosino_player_gesture_cancel(&_playerGesture);
         _seekPreview=false;
     }
-    if(view!=_view) detachCovers();
+    if(view!=_view&&!_feedTransition&&view!=View::Quick)detachCovers();
     if(_view==View::OfflineProgress&&view!=_view&&_worker) _worker->offline_cancel.store(true);
-    if(view!=_view) { _speech.cancel(); _topbarScroll.reset(); }
+    if(view!=_view) { _speech.cancel(); _topbarScroll.reset(); _headerDy=_feedTarget=0; }
     _view=view; _rebuild=true; _returnScroll=-1;
 }
 bool BiliBili::open(View view,bool nested) {
@@ -811,7 +934,7 @@ bool BiliBili::open(View view,bool nested) {
     if(_trailSize==sizeof(_trail)/sizeof(_trail[0])) { showNotice("浏览层级已满，请先返回一页"); return false; }
     auto &page=_trail[_trailSize++];
     page={_view,_page,_folder,_authorMid,_resumeCid,_resumePosition,{}};
-    if(_body&&_view==_presentedView&&!_waitingFor&&(isVideoList(_view)||_view==View::Folders))
+    if(_body&&_view==_presentedView&&!_waitingFor&&!playbackPage())
         page.scrollY=std::max<int32_t>(0,lv_obj_get_scroll_y(_body));
     copyText(page.bvid,sizeof(page.bvid),_detailBvid);
     page.extraKind=_extraKind; page.extraVariant=_extraVariant;
@@ -833,6 +956,7 @@ void BiliBili::selectTab(View view) {
 }
 bool BiliBili::returnPage(bool reload,bool slide) {
     if(!_trailSize) return false;
+    const bool fromPlayer=_view==View::Player;
     const auto &page=_trail[--_trailSize];
     _waitingFor=0;
     _page=page.page; _folder=page.folder; _authorMid=page.author; _resumeCid=page.resumeCid; _resumePosition=page.resumePosition;
@@ -842,7 +966,7 @@ bool BiliBili::returnPage(bool reload,bool slide) {
     copyText(_extraQuery,sizeof(_extraQuery),page.extraQuery);
     navigate(page.view,slide?-1:0);
     _returnScroll=page.scrollY;
-    if(reload&&!(page.view==View::Detail&&_model&&!strcmp(_detailBvid,_model->selected.bvid))) refresh();
+    if(reload&&!(fromPlayer&&page.view==View::Comments&&commentPageCurrent())&&!(page.view==View::Detail&&_model&&!strcmp(_detailBvid,_model->selected.bvid))) refresh();
     return true;
 }
 bool BiliBili::playbackPage() const {
@@ -864,6 +988,11 @@ bool BiliBili::isVideoList(View view) {
 void BiliBili::refresh(bool force) {
     bili::Command cmd; cmd.page=_page; cmd.force_refresh=force;
     switch(_view) {
+        case View::Inbox: cmd.op=bili::Op::DirectList;send(cmd);return;
+        case View::Conversation:
+            if(_authorMid!=_dm.peer){_dm=DirectUI{};_dm.peer=_authorMid;_dm.owner=_model->mid;_dm.bottom=true;_dm.uncertain=directLocked();}
+            _directRefreshAt=lv_tick_get()+16000;
+            cmd.author_mid=_dm.peer;cmd.op=bili::Op::DirectHistory;send(cmd);return;
         case View::Home: cmd.op=bili::Op::Feed; break;
         case View::Videos: cmd.op=_folder?bili::Op::Favorites:bili::Op::Search; break;
         case View::Profile: cmd.op=bili::Op::Me; break;
@@ -898,20 +1027,26 @@ void BiliBili::refresh(bool force) {
     send(cmd);
 }
 void BiliBili::render() {
+    if(_inlineActive||_feedTransition)return;
     if(!mayRebuild(presentationBusy(_body))) { _rebuild=true; return; }
     if(!_root||!_foreground) return;
+    if(_view==View::Quick&&presentQuick())return;
+    _quickBase=nullptr;
     const int slideDirection=_pageSlide;
     _pageSlide=0;
     const bool restoreScroll=_body&&_view==_presentedView&&_page==_presentedPage&&_folder==_presentedFolder;
     const int32_t scrollX=restoreScroll?lv_obj_get_scroll_x(_body):0;
     const int32_t scrollY=restoreScroll?lv_obj_get_scroll_y(_body):0;
+    _rebuild=false;detachCanvas();detachCovers();
     _presentedView=_view;_presentedPage=_page;_presentedFolder=_folder;
-    _rebuild=false; detachCanvas(); detachCovers();
     _playerTapPending=_playerTerminal=false;
     closePlayerInfo();
     // The IME owns its keyboard and candidate panel.
     if(_ime) { lv_obj_delete(_ime); _ime=nullptr; _keyboard=nullptr; }
-    lv_obj_clean(_root); _canvas=_edit=_tokenEdit=_keyboard=_body=_notice=nullptr;
+    _cardActions=nullptr;_menuIndex=-1;
+    lv_obj_clean(_root); resetBiliDetailWidgets();
+    _feedHeader=_feedMark=_nextPanel=nullptr;_dragLive=false;_neighborBuilt=-1;
+    _canvas=_edit=_tokenEdit=_keyboard=_body=_notice=nullptr;
     _time=_progress=_playLabel=_playerControls=nullptr;
     _qualityLabel=_fitLabel=_rotationLabel=_danmakuLabel=nullptr;
     _speechLabel=_headerTitle=nullptr; _compactBody=false;
@@ -922,14 +1057,15 @@ void BiliBili::render() {
     _canvasWidth=_canvasHeight=0;
     const bool playerPage=_view==View::Player;
     if(_timer) lv_timer_set_period(_timer,playerPage?16:50);
-    const bool tabs=_view==View::Home||_view==View::Discover||_view==View::Profile;
-    const int headerInset=playerPage?(_playerWidth-_width)/2:0;
-    lv_obj_set_x(_root,playerPage?0:28);
-    lv_obj_set_width(_root,playerPage?_playerWidth:_width);
-    const bool refreshHeader=_view==View::Home||_view==View::Profile;
-    if(!playerPage&&_view!=View::Home)
-        iconButton(_root,refreshHeader?bili_glyph_refresh:bili_glyph_back,nullptr,headerInset,0,46,40,
-                   refreshHeader?Action::Refresh:Action::Back,0,IconLayout::Symbol);
+    const bool tabs=hasDock();
+    const bool channel=feedChannel()>=0;
+    const bool detail=_view==View::Detail||_view==View::Comments;
+    const bool standalone=detail||_view==View::Profile||_view==View::Quick;
+    const int headerInset=0;
+    lv_obj_set_pos(_root,playerPage?0:12,playerPage?8:0);
+    lv_obj_set_size(_root,playerPage?_playerWidth:_width,playerPage?_height-24:_height);
+    if(!playerPage&&!channel&&!standalone)
+        iconButton(_root,bili_glyph_back,nullptr,0,0,46,40,Action::Back,0,IconLayout::Symbol);
     const char *title="哔哩哔哩";
     switch(_view) {
     case View::Home:title="推荐";break; case View::Discover:title="发现";break;
@@ -964,22 +1100,26 @@ void BiliBili::render() {
     case View::OfflineProgress:title="离线下载";break;
     case View::WearMenu:title="快捷菜单";break;
     case View::WearSettings:title="小屏设置";break;
+    case View::Quick:title="快捷入口";break;
+    case View::Preferences:title="设置";break;
+    case View::Inbox:title="消息";break;
+    case View::Conversation:title=_dm.name[0]?_dm.name:"私信";break;
+    case View::DirectCompose:title="写私信";break;
+    case View::DirectReview:title="确认操作";break;
+    case View::DirectTools:title="聊天设置";break;
     }
-    if(_view==View::Home) {
-        auto *brand=glyph(_root,bili_glyph_tv,_palette.accent);
-        lv_obj_set_pos(brand,3,8);
-        _headerTitle=label(_root,"哔哩哔哩",34,7,84,&hosino_font_20);
-        lv_obj_set_style_text_color(_headerTitle,lv_color_hex(_palette.accent),0);
-        iconButton(_root,bili_glyph_search,"搜索视频",126,0,_width-178,40,Action::Search);
-        iconButton(_root,bili_glyph_refresh,nullptr,_width-46,0,46,40,Action::Refresh,0,IconLayout::Symbol);
-    } else if(!playerPage) {
+    if(channel) paintFeedHeader();
+    else if(!playerPage&&!standalone) {
         _headerTitle=label(_root,title,82,7,_width-164,&hosino_font_20);
         lv_obj_set_style_text_align(_headerTitle,LV_TEXT_ALIGN_CENTER,0);
         lv_obj_set_height(_headerTitle,30);
         lv_label_set_long_mode(_headerTitle,LV_LABEL_LONG_MODE_DOTS);
     }
     if(_view==View::Discover) iconButton(_root,bili_glyph_search,nullptr,_width-46,0,46,40,Action::Search,0,IconLayout::Symbol);
-    else if(_view==View::Profile) button(_root,"连接",_width-70,0,70,38,Action::Settings);
+    else if(channel||standalone) { /* Custom headers have their own actions. */ }
+    else if(_view==View::Inbox)iconButton(_root,bili_glyph_refresh,nullptr,_width-46,0,46,40,Action::DirectRefresh,0,IconLayout::Symbol);
+    else if(_view==View::Conversation)iconButton(_root,bili_glyph_more,nullptr,_width-46,0,46,40,Action::DirectTools,0,IconLayout::Symbol);
+    else if(_view==View::DirectCompose)button(_root,"下一步",_width-80,0,80,38,Action::DirectReview,0,true);
     else if(_view==View::Settings) button(_root,"保存",_width-70,0,70,38,Action::Save,0,true);
     else if(_view==View::OfflineOptions) button(_root,"下载",_width-76,0,76,38,Action::OfflineConfirm,0,true);
     else if(_view==View::Options&&showsVodOptions()) {
@@ -1001,20 +1141,9 @@ void BiliBili::render() {
     else if((_view!=View::Home&&isVideoList(_view))||_view==View::Folders||_view==View::FavoritePick||_view==View::Detail||_view==View::Comments||_view==View::CommentThread||_view==View::Author||
             _view==View::HotSearch||_view==View::AnimeSchedule||_view==View::Extra||_view==View::Offline)
         iconButton(_root,bili_glyph_refresh,nullptr,_width-46,0,46,40,Action::Refresh,0,IconLayout::Symbol);
-    if(tabs) {
-        auto *bar=panel(_root,0,_height-46,_width,46,16,_palette.surface);
-        const char *labels[]={"推荐","发现","我的"};
-        const lv_image_dsc_t *icons[]={&bili_glyph_tv,&bili_glyph_compass,&bili_glyph_person};
-        const View views[]={View::Home,View::Discover,View::Profile};
-        const Action actions[]={Action::Home,Action::Discover,Action::Profile};
-        for(int i=0;i<3;++i) {
-            const int x=_width*i/3, w=_width*(i+1)/3-x;
-            iconButton(bar,*icons[i],labels[i],x,0,w,46,actions[i],0,IconLayout::Tab,_view==views[i]);
-            if(_view==views[i]) panel(bar,x+(w-24)/2,1,24,3,2,_palette.accent);
-        }
-    }
+    if(tabs) paintDock();
     if(!playerPage) {
-        _notice=label(_root,_noticeText,headerInset,_height-(tabs?72:26),_width,&hosino_font_14);
+        _notice=label(_root,_noticeText,headerInset,_height-(tabs?DockHeight+26:_view==View::Conversation?81:26),_width,&hosino_font_14);
         lv_obj_set_style_text_color(_notice,lv_color_hex(_palette.muted),0); lv_obj_set_height(_notice,24);
         lv_label_set_long_mode(_notice,LV_LABEL_LONG_MODE_DOTS);
     }
@@ -1023,65 +1152,71 @@ void BiliBili::render() {
     lv_obj_set_size(_body,playerPage?_playerWidth:_width,playerPage?playerPictureHeight():1);
     if(!playerPage) sizeBrowseBody();
     lv_obj_set_scroll_dir(_body,LV_DIR_VER); lv_obj_set_style_pad_bottom(_body,playerPage?0:10,0);
-    if(tabs) {
-        lv_obj_add_flag(_body,LV_OBJ_FLAG_CLICKABLE);
-        for(const auto code:{LV_EVENT_PRESSED,LV_EVENT_RELEASED,LV_EVENT_PRESS_LOST}) lv_obj_add_event_cb(_body,pageTouch,code,this);
+    if(tabs){lv_obj_add_flag(_body,LV_OBJ_FLAG_CLICKABLE);bindSwipe(_body);}
+    if(channel){
+        if(_experience.autoFold&&_returnScroll>34){_headerDy=_feedTarget=HeaderRow;_topbarScroll.update(_returnScroll);}
+        setFeedTop(_headerDy);
+        lv_obj_add_event_cb(_body,feedScroll,LV_EVENT_SCROLL,this);
+        if(_entryShift)hosino_ui_motion_enter(_body,hosino_ui_motion_set_x,_entryShift,182);
+        _entryShift=0;
+    }else if(_view!=View::Quick&&slideDirection) {
+        if(_view==View::WearMenu)hosino_ui_motion_lift_in(_body);
+        else hosino_ui_motion_enter(_body,hosino_ui_motion_set_x,slideDirection*(detail?31:42),172);
     }
-    // Only the content moves. The header, tabs, and system edge stay fixed.
-    if(slideDirection>0&&_view==View::WearMenu) hosino_ui_motion_lift_in(_body);
-    else if(slideDirection) hosino_ui_motion_slide_in(_body,slideDirection);
     if(!_model) { label(_body,"内存不足，请先关闭其他应用",0,20,_width); return; }
     const auto &m=*_model;
-    if(_waitingFor&&_view!=View::Player&&_view!=View::Options&&_view!=View::Search&&_view!=View::ExtraSearch&&_view!=View::Settings) {
-        label(_body,_view==View::Profile?"正在查询服务器登录状态…":"正在读取…",0,20,_width); return;
+    if(_waitingFor&&!detail&&_view!=View::Inbox&&_view!=View::Preferences&&_view!=View::Profile&&_view!=View::Quick&&_view!=View::Player&&_view!=View::Options&&_view!=View::Search&&_view!=View::ExtraSearch&&_view!=View::Settings) {
+        if(channel||_view==View::Folders||isVideoList(_view))paintLoading();
+        else label(_body,"正在读取…",0,20,_width);
+        return;
     }
-    if(isVideoList(_view)||_view==View::Folders||_view==View::FavoritePick) {
-        int y=0;
-        if(!m.ready) label(_body,"正在加载连接配置…",0,y,_width);
-        else if(!m.count) label(_body,m.busy?"正在读取…":"暂无内容",0,y,_width);
-        else for(unsigned i=0;i<m.count;++i) {
-            const auto &row=m.rows[i];
-            const bool folder=_view==View::Folders||_view==View::FavoritePick;
-            auto *card=button(_body,row.video.title,0,y,_width,folder?76:BILI_COVER_ROW_HEIGHT,folder?Action::PickFolder:Action::Select,i);
-            auto *name=lv_obj_get_child(card,0);
-            if(folder) {
-                lv_obj_set_style_pad_all(card,0,0);
-                auto *mark=glyph(card,bili_glyph_folder,_palette.accent);
-                lv_obj_align(mark,LV_ALIGN_LEFT_MID,14,0);
-                lv_obj_align(name,LV_ALIGN_TOP_LEFT,52,12);
-                lv_obj_set_size(name,_width-74,28);
-                lv_obj_set_style_text_align(name,LV_TEXT_ALIGN_LEFT,0);
-            } else {
-                _coverCards[i]=card;
-                bili_cover_row_widgets(card,name,_width,&_placeholder,&_coverCanvases[i],&_coverHints[i]);
-                const int duration=static_cast<int>(row.video.duration);
-                if(duration>0) {
-                    char stamp[24];
-                    if(duration>=3600) snprintf(stamp,sizeof(stamp),"%d:%02d:%02d",duration/3600,duration/60%60,duration%60);
-                    else snprintf(stamp,sizeof(stamp),"%d:%02d",duration/60,duration%60);
-                    auto *badge=label(lv_obj_get_parent(_coverCanvases[i]),stamp,0,0,LV_SIZE_CONTENT,&lv_font_montserrat_14);
-                    lv_obj_set_style_pad_hor(badge,4,0);
-                    lv_obj_set_style_radius(badge,3,0);
-                    lv_obj_set_style_bg_color(badge,lv_color_hex(0x15151d),0);
-                    lv_obj_set_style_bg_opa(badge,LV_OPA_COVER,0);
-                    lv_obj_set_style_text_color(badge,lv_color_white(),0);
-                    lv_obj_align(badge,LV_ALIGN_BOTTOM_RIGHT,-3,-3);
-                    lv_obj_remove_flag(badge,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
-                }
+    if(detail) {
+        renderBiliDetail();
+        if(_waitingFor)return;
+    } else if(_view==View::Preferences) {
+        paintPreferences();
+    } else if(_view==View::Inbox) {
+        paintInbox();
+    } else if(_view==View::Conversation||_view==View::DirectTools) {
+        paintConversation();
+    } else if(_view==View::DirectReview) {
+        paintDirectReview();
+    } else if(_view==View::Quick) {
+        renderQuickPanel();
+    } else if(_view==View::Folders||_view==View::FavoritePick) {
+        renderFolders();
+    } else if(_view==View::Profile) {
+        renderMine();
+    } else if(feedChannel()>=3) {
+        paintChannel(feedChannel()==4);
+    } else if(isVideoList(_view)) {
+        int y=_view==View::Popular?paintHotTools():0;
+        if(!m.ready) paintLoading();
+        else if(!m.count) {
+            label(_body,m.busy?"正在读取…":"暂无内容",6,y+12,_width-12);
+            button(_body,"重新加载",(_width-148)/2,y+52,148,42,Action::Refresh);
+        } else if(_view==View::Home) paintGrid();
+        else {
+            for(unsigned i=0;i<m.count&&i<CoverRows;i++){
+                const auto &v=m.rows[i].video;
+                auto *card=feedKey(_body,0,y,_width,102,Action::Select,i);
+                addCover(i,card,3,8,144,81,static_cast<int>(v.duration));
+                feedLine(card,v.title,158,7,_width-165,_palette.text,bodyFont(),2);
+                char meta[140]{};
+                if(_view==View::History&&v.resume_seconds>0){
+                    const int p=static_cast<int>(v.resume_seconds);
+                    snprintf(meta,sizeof(meta),"%s · 看到 %d:%02d",v.author,p/60,p%60);
+                }else copyText(meta,sizeof(meta),v.author);
+                auto *tag=feedLine(card,"UP",159,63,26,_palette.muted,&hosino_font_14);
+                lv_obj_set_style_border_color(tag,lv_color_hex(_palette.muted),0);
+                lv_obj_set_style_border_width(tag,1,0);lv_obj_set_style_radius(tag,4,0);
+                lv_obj_set_style_text_align(tag,LV_TEXT_ALIGN_CENTER,0);
+                feedLine(card,meta,192,62,_width-198,_palette.muted,bodyFont());
+                panel(card,0,100,_width,1,0,dayMode()?0xebecef:_palette.surface);
+                y+=102;
             }
-            char subtitle[144];
-            if(folder) snprintf(subtitle,sizeof(subtitle),"%u 个视频",row.count);
-            else if(_view==View::History&&row.video.resume_seconds>0) {
-                const int seconds=static_cast<int>(row.video.resume_seconds);
-                snprintf(subtitle,sizeof(subtitle),"%s · 看到 %d:%02d",row.video.author,seconds/60,seconds%60);
-            } else copyText(subtitle,sizeof(subtitle),row.video.author);
-            auto *sub=label(card,subtitle,folder?52:148,folder?45:55,folder?_width-74:_width-156,&hosino_font_14);
-            lv_obj_set_style_text_color(sub,lv_color_hex(_palette.muted),0);
-            lv_obj_set_height(sub,22);lv_label_set_long_mode(sub,LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_remove_flag(sub,LV_OBJ_FLAG_CLICKABLE|LV_OBJ_FLAG_SCROLLABLE);
-            y+=folder?84:BILI_COVER_ROW_STEP;
+            pageControls(y+4);
         }
-        pageControls(m.count?y:52);
     } else if(_view==View::Discover) {
         renderDiscover();
     } else if(_view==View::ExtraHub) {
@@ -1111,117 +1246,12 @@ void BiliBili::render() {
         if(_interactionSerial) label(_body,"正在提交…",6,y+12,_width-12);
         else button(_body,_interactionUnverified?"已在手机核对":"确认提交",0,y,_width,52,
                     _interactionUnverified?Action::InteractionResolve:Action::InteractionSend,0,true);
-    } else if(_view==View::Detail) {
-        if(!m.selected.bvid[0]||strcmp(m.selected.bvid,_detailBvid)) { label(_body,"正在获取视频详情…",0,20,_width); return; }
-        auto *name=label(_body,m.selected.title,0,0,_width,&hosino_font_20); lv_label_set_long_mode(name,LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_update_layout(name); int y=lv_obj_get_height(name)+12;
-        if(m.selected.author_mid) { iconButton(_body,bili_glyph_person,m.selected.author,0,y,_width,42,Action::Author); y+=48; }
-        else { label(_body,m.selected.author,0,y,_width); y+=30; }
-        if(m.selected_views) {
-            char views[64]; snprintf(views,sizeof(views),"%llu 次播放",static_cast<unsigned long long>(m.selected_views));
-            auto *meta=label(_body,views,0,y,_width,&hosino_font_14);
-            lv_obj_set_style_text_color(meta,lv_color_hex(_palette.muted),0); y+=26;
-        }
-        const int cell=(_width-8)/2;
-        char play[48]="播放";
-        if(_resumePosition>0) {
-            const int seconds=static_cast<int>(_resumePosition);
-            snprintf(play,sizeof(play),"继续 %d:%02d",seconds/60,seconds%60);
-        }
-        iconButton(_body,bili_glyph_play,play,0,y,_resumePosition>0?cell:_width,50,Action::Play,0,IconLayout::Row,true);
-        if(_resumePosition>0) button(_body,"从头播放",cell+8,y,cell,50,Action::PlayFromStart);
-        y+=60;
-        const int step=(_width+4)/4;
-        iconButton(_body,bili_glyph_chat,"评论",0,y,step-4,56,Action::Comments,0,IconLayout::Tile);
-        iconButton(_body,bili_glyph_film,"相关视频",step,y,step-4,56,Action::Related,0,IconLayout::Tile);
-        iconButton(_body,bili_glyph_folder,"收藏",step*2,y,step-4,56,Action::Favorite,0,IconLayout::Tile);
-        iconButton(_body,bili_glyph_share,"分享",step*3,y,_width-step*3,56,Action::Share,0,IconLayout::Tile);
-        y+=64;
-        if(m.interactions) {
-            constexpr Interaction actions[]={Interaction::Like,Interaction::Coin,Interaction::Triple,Interaction::Unlike};
-            int shown=0;
-            for(auto action:actions) if(m.interactions&bili::interactionBit(action)) {
-                button(_body,interactionTitle(action),shown%2*(cell+8),y+shown/2*50,cell,44,Action::InteractionAsk,static_cast<int>(action));
-                ++shown;
-            }
-            y+=(shown+1)/2*50;
-        }
-        if(m.selected.cid) { button(_body,"下载到 TF 卡",0,y,_width,44,Action::OfflineStart); y+=52; }
-        {
-            const bool fromLater=_trailSize&&_trail[_trailSize-1].view==View::WatchLater;
-            button(_body,fromLater?"从稍后再看移除":"稍后再看",0,y,_width,44,
-                   fromLater?Action::WatchLaterRemove:Action::WatchLaterAdd); y+=52;
-        }
-        if(_folder) { button(_body,"从当前收藏夹移除",0,y,_width,42,Action::Remove); y+=52; }
-        for(unsigned i=0;i<m.part_count;++i) { char line[168]; snprintf(line,sizeof(line),"P%u  %s",i+1,m.parts[i].title); button(_body,line,0,y,_width,46,Action::Part,i); y+=54; }
-        if(m.selected_description[0]) {
-            auto *description=label(_body,m.selected_description,0,y+8,_width);
-            lv_label_set_long_mode(description,LV_LABEL_LONG_MODE_WRAP);
-        }
-    } else if(_view==View::Profile) {
-        int y=0;
-        const int cell=(_width-8)/2;
-        if(!_loaded||!m.ready||m.account==bili::AccountState::Unknown) {
-            const char *message=!_loaded||!m.ready?"正在读取连接配置…":
-                                m.configured?"登录状态待确认，点左上角刷新":"请点右上角「连接」配置服务器";
-            label(_body,message,0,8,_width); y+=62;
-        } else if(bili::canRequestQr(m.account)) {
-            const bool reauthorize=m.account==bili::AccountState::Reauthorize;
-            if(reauthorize) {
-                label(_body,"服务器登录凭据无效",0,y,_width); y+=38;
-            }
-            button(_body,reauthorize?"重新扫码授权":"使用手机B站扫码",0,y,_width,50,Action::Login,0,true); y+=64;
-        } else {
-            auto *identity=panel(_body,0,0,_width,70,14,_palette.surface);
-            auto *avatar=panel(identity,12,13,44,44,22,_palette.accent);
-            lv_obj_center(glyph(avatar,bili_glyph_person,_palette.background));
-            auto *nick=label(identity,m.name,68,6,_width-80,&hosino_font_20);
-            lv_obj_set_height(nick,29); lv_label_set_long_mode(nick,LV_LABEL_LONG_MODE_DOTS);
-            char line[180]; snprintf(line,sizeof(line),"LV%d · 硬币 %.1f%s%s",m.level,m.coins,m.vip[0]?" · ":"",m.vip);
-            auto *stats=label(identity,line,68,41,_width-80,&hosino_font_14);
-            lv_obj_set_height(stats,21); lv_label_set_long_mode(stats,LV_LABEL_LONG_MODE_DOTS);
-            lv_obj_set_style_text_color(stats,lv_color_hex(_palette.muted),0);
-            y=78;
-            const int step=(_width+4)/4;
-            iconButton(_body,bili_glyph_folder,"收藏夹",0,y,step-4,58,Action::Folders,0,IconLayout::Tile);
-            iconButton(_body,bili_glyph_history,"观看历史",step,y,step-4,58,Action::History,0,IconLayout::Tile);
-            iconButton(_body,bili_glyph_clock,"稍后再看",step*2,y,step-4,58,Action::WatchLater,0,IconLayout::Tile);
-            iconButton(_body,bili_glyph_pulse,"关注动态",step*3,y,_width-step*3,58,Action::Dynamics,0,IconLayout::Tile);
-            y+=66;
-            iconButton(_body,bili_glyph_chat,"消息中心",0,y,cell,46,Action::ExtraOpen,static_cast<int>(ExtraKind::NotificationReply));
-            iconButton(_body,bili_glyph_pulse,"图文动态",cell+8,y,cell,46,Action::ExtraOpen,static_cast<int>(ExtraKind::Dynamics)); y+=54;
-            if(m.mid) {
-                button(_body,"我的关注",0,y,cell,46,Action::ExtraOpen,static_cast<int>(ExtraKind::Following));
-                button(_body,"我的粉丝",cell+8,y,cell,46,Action::ExtraOpen,static_cast<int>(ExtraKind::Followers)); y+=54;
-            }
-        }
-        iconButton(_body,bili_glyph_history,"本机续播",0,y,cell,46,Action::LocalHistory);
-        iconButton(_body,bili_glyph_download,"离线缓存",cell+8,y,cell,46,Action::OfflineOpen); y+=54;
-        iconButton(_body,bili_glyph_keys,"普通页按键",0,y,cell,46,Action::Shortcuts);
-        iconButton(_body,bili_glyph_play,"播放设置",cell+8,y,cell,46,Action::Options); y+=54;
-        iconButton(_body,bili_glyph_sliders,"小屏设置",0,y,cell,46,Action::WearSettings);
-        iconButton(_body,bili_glyph_grid,"快捷菜单",cell+8,y,cell,46,Action::WearMenu); y+=54;
-        if(_loaded&&m.account==bili::AccountState::SignedIn) button(_body,"退出登录",0,y,_width,44,Action::Logout);
-    } else if(_view==View::Comments||_view==View::CommentThread) {
+    } else if(_view==View::CommentThread) {
         renderComments();
     } else if(_view==View::DanmakuOptions) {
         renderDanmakuOptions();
     } else if(_view==View::Author) {
-        if(m.author_mid!=_authorMid) { label(_body,"请刷新 UP 主资料",0,12,_width); return; }
-        auto *name=label(_body,m.author_name,0,6,_width,&hosino_font_20);
-        lv_obj_update_layout(name);
-        auto *bio=label(_body,m.author_description,0,lv_obj_get_height(name)+18,_width);
-        lv_label_set_long_mode(bio,LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_update_layout(bio);
-        int y=lv_obj_get_y(bio)+lv_obj_get_height(bio)+18;
-        button(_body,"查看投稿",0,y,_width,48,Action::AuthorVideos,0,true); y+=56;
-        const int cell=(_width-8)/2;
-        button(_body,"关注列表",0,y,cell,46,Action::ExtraOpen,static_cast<int>(ExtraKind::Following));
-        button(_body,"粉丝列表",cell+8,y,cell,46,Action::ExtraOpen,static_cast<int>(ExtraKind::Followers)); y+=54;
-        if(m.interactions&bili::interactionBit(Interaction::Follow)) {
-            button(_body,"关注",0,y,cell,46,Action::InteractionAsk,static_cast<int>(Interaction::Follow));
-            button(_body,"取消关注",cell+8,y,cell,46,Action::InteractionAsk,static_cast<int>(Interaction::Unfollow));
-        }
+        renderBiliAuthor();
     } else if(_view==View::Share) {
 #if LV_USE_QRCODE
         char url[384];
@@ -1265,11 +1295,12 @@ void BiliBili::render() {
 #else
         label(_body,"固件未启用二维码组件",0,20,_width);
 #endif
-    } else if(_view==View::Settings||_view==View::Search||_view==View::ExtraSearch||_view==View::CommentComposer||_view==View::ActivityComposer) {
+    } else if(_view==View::Settings||_view==View::Search||_view==View::ExtraSearch||_view==View::CommentComposer||_view==View::ActivityComposer||_view==View::DirectCompose) {
         const bool settings=_view==View::Settings;
         const bool activity=_view==View::ActivityComposer;
-        const bool composing=_view==View::CommentComposer||activity;
-        const bool draftPending=activity?_interactionSerial!=0:_commentSerial!=0;
+        const bool direct=_view==View::DirectCompose;
+        const bool composing=_view==View::CommentComposer||activity||direct;
+        const bool draftPending=direct?_dm.pending!=0:activity?_interactionSerial!=0:_commentSerial!=0;
         const int editHeight=composing?86:44;
         _edit=lv_textarea_create(_body); lv_obj_set_pos(_edit,0,0); lv_obj_set_size(_edit,_width,editHeight);
         lv_textarea_set_one_line(_edit,!composing); lv_textarea_set_max_length(_edit,settings?240:composing?384:255);
@@ -1277,8 +1308,9 @@ void BiliBili::render() {
         char placeholder[100]="写评论";
         if(composing&&_draftAuthor[0]) snprintf(placeholder,sizeof(placeholder),"回复 %s",_draftAuthor);
         if(activity) copyText(placeholder,sizeof(placeholder),"输入动态内容");
+        if(direct)copyText(placeholder,sizeof(placeholder),"写私信，下一步确认收件人");
         lv_textarea_set_placeholder_text(_edit,settings?"https://域名/bili":composing?placeholder:"输入拼音，点候选字后搜索");
-        lv_textarea_set_text(_edit,settings?m.base:activity?_activityDraft:composing?_commentDraft:_view==View::ExtraSearch?_extraQuery:_query);
+        lv_textarea_set_text(_edit,settings?m.base:direct?_dm.draft:activity?_activityDraft:composing?_commentDraft:_view==View::ExtraSearch?_extraQuery:_query);
         if(settings) {
             _tokenEdit=lv_textarea_create(_body); lv_obj_set_pos(_tokenEdit,0,48); lv_obj_set_size(_tokenEdit,_width,44);
             lv_textarea_set_one_line(_tokenEdit,true); lv_textarea_set_password_mode(_tokenEdit,true); lv_textarea_set_max_length(_tokenEdit,192);
@@ -1312,7 +1344,7 @@ void BiliBili::render() {
                 }
             }
 #if LV_USE_IME_PINYIN
-            if(!_keyboardMode&&(!composing||!_commentSerial)) {
+            if(!_keyboardMode&&(!composing||!draftPending)) {
                 _ime=lv_ime_pinyin_create(_body); lv_obj_set_style_text_font(_ime,bodyFont(),0);
                 lv_ime_pinyin_set_keyboard(_ime,_keyboard); lv_ime_pinyin_set_mode(_ime,LV_IME_PINYIN_MODE_K26);
                 auto *panel=lv_ime_pinyin_get_cand_panel(_ime); lv_obj_set_align(panel,LV_ALIGN_TOP_LEFT);
@@ -1347,6 +1379,7 @@ void BiliBili::render() {
             button(_body,timer,0,y+108,_width,46,Action::SleepTimer);
         }
     }
+    if(channel&&!_waitingFor)rememberFeed();
     if(_returnScroll>=0||restoreScroll) {
         lv_obj_update_layout(_body);
         lv_obj_scroll_to(_body,scrollX,_returnScroll>=0?_returnScroll:scrollY,LV_ANIM_OFF);
@@ -1398,30 +1431,14 @@ void BiliBili::pageControls(int y) {
     if(_page>1) button(_body,"上一页",0,y,82,42,Action::Previous);
     if(m.more) button(_body,"下一页",_width-82,y,82,42,Action::Next);
 }
-void BiliBili::renderDiscover() {
-    const int cell=(_width-8)/2;
-    const int step=(_width+6)/3;
-    iconButton(_body,bili_glyph_fire,"全站热门",0,0,step-6,62,Action::Popular,0,IconLayout::Tile);
-    iconButton(_body,bili_glyph_chart,"排行榜",step,0,step-6,62,Action::Ranking,0,IconLayout::Tile);
-    iconButton(_body,bili_glyph_tv,"直播",step*2,0,_width-step*2,62,Action::ExtraOpen,
-               static_cast<int>(ExtraKind::LiveRecommended),IconLayout::Tile);
-    iconButton(_body,bili_glyph_search,"热搜榜",0,70,cell,46,Action::HotSearch);
-    iconButton(_body,bili_glyph_calendar,"番剧时间表",cell+8,70,cell,46,Action::AnimeSchedule);
-    iconButton(_body,bili_glyph_pulse,"关注动态",0,124,cell,46,Action::Dynamics);
-    iconButton(_body,bili_glyph_grid,"更多发现",cell+8,124,cell,46,Action::ExtraHub);
-    iconButton(_body,bili_glyph_history,"观看历史",0,178,cell,46,Action::History);
-    iconButton(_body,bili_glyph_folder,"收藏夹",cell+8,178,cell,46,Action::Folders);
-    iconButton(_body,bili_glyph_bookmark,"稍后再看",0,232,cell,46,Action::WatchLater);
-    iconButton(_body,bili_glyph_play,"本机续播",cell+8,232,cell,46,Action::LocalHistory);
-    iconButton(_body,bili_glyph_keys,"普通页按键",0,286,cell,46,Action::Shortcuts);
-}
+void BiliBili::renderDiscover() { paintDiscovery(); }
 void BiliBili::renderExtraHub() {
     const int cell=(_width-8)/2;
     constexpr ExtraKind kinds[]={ExtraKind::Weekly,ExtraKind::MustWatch,ExtraKind::CategoryRanking,ExtraKind::Dynamics,
                                  ExtraKind::LiveRecommended,ExtraKind::LiveFollowing,ExtraKind::NotificationReply};
     for(unsigned i=0;i<sizeof(kinds)/sizeof(kinds[0]);++i) {
         const char *name=kinds[i]==ExtraKind::NotificationReply?"消息中心":extraTitle(kinds[i]);
-        button(_body,name,(cell+8)*(i%2),i/2*60,cell,50,Action::ExtraOpen,static_cast<int>(kinds[i]));
+        button(_body,name,(cell+8)*(i%2),i/2*60,cell,50,kinds[i]==ExtraKind::NotificationReply?Action::Inbox:Action::ExtraOpen,static_cast<int>(kinds[i]));
     }
     button(_body,"TF 离线",cell+8,180,cell,50,Action::OfflineOpen);
 }
@@ -1517,6 +1534,7 @@ void BiliBili::renderExtras() {
     }
     if(!m.extra_count) { label(_body,"暂无内容",0,y+12,_width); y+=45; }
     for(unsigned i=detail?1U:0U;i<m.extra_count;++i) {
+        if(creatorRow(i,y)){y+=84;continue;}
         const auto &item=m.extra_items[i];
         const bool cover=item.cover[0];
         const int height=cover?BILI_COVER_ROW_HEIGHT:92;
@@ -1594,11 +1612,7 @@ void BiliBili::renderOffline() {
         button(_body,_offlineDeleteArmed?"确认删除文件":"删除离线文件",0,y+64,_width,48,Action::OfflineRemove);
         return;
     }
-    if(m.offline_page!=static_cast<unsigned>(_page)) { label(_body,"请检查 TF 卡后点刷新",0,12,_width); return; }
-    if(!m.offline_count) label(_body,"暂无离线视频",0,12,_width);
-    for(unsigned i=0;i<m.offline_count;++i)
-        button(_body,m.offline_items[i].title,0,i*56,_width,49,Action::OfflineSelect,i);
-    pageControls(m.offline_count?m.offline_count*56:56);
+    paintOfflineList();
 }
 void BiliBili::renderWearMenu(bool settings) {
     using Prefs=bili::BiliSmallScreenPrefs;
@@ -1620,7 +1634,7 @@ void BiliBili::renderWearMenu(bool settings) {
         } else button(_body,Prefs::menuCaption(item),0,y,_width,46,Action::WearMenuPick,static_cast<int>(item));
         y+=settings?44:54;
     }
-    if(!settings) button(_body,"小屏设置",0,y,_width,46,Action::WearSettings);
+    if(!settings) button(_body,"设置",0,y,_width,46,Action::Preferences);
 }
 void BiliBili::updateSpeech() {
     if(!_speechLabel||!_edit) return;
@@ -1633,7 +1647,7 @@ void BiliBili::updateSpeech() {
     if(state==State::Ready) {
         char text[385]{};
         const char *draft=lv_textarea_get_text(_edit);
-        const size_t limit=(_view==View::CommentComposer||_view==View::ActivityComposer)?sizeof(_commentDraft):sizeof(_query);
+        const size_t limit=(_view==View::CommentComposer||_view==View::ActivityComposer||_view==View::DirectCompose)?sizeof(_commentDraft):sizeof(_query);
         const size_t used=strlen(draft);
         if(used>=limit||!_speech.take(text,limit-used)) {
             constexpr char notice[]="语音已识别，请缩短原文字以便填入";
@@ -1676,18 +1690,7 @@ void BiliBili::renderKeyActions() {
         y+=54;
     }
 }
-void BiliBili::renderSearchStart() {
-    const int cell=(_width-8)/2;
-    button(_body,"输入关键词 / BV",0,0,cell,54,Action::SearchInput,0,true);
-    button(_body,"热搜榜",cell+8,0,cell,54,Action::HotSearch);
-    button(_body,"搜索 UP 主",0,64,cell,48,Action::ExtraSearch,static_cast<int>(ExtraKind::Creators));
-    button(_body,"搜索番剧",cell+8,64,cell,48,Action::ExtraSearch,static_cast<int>(ExtraKind::Series));
-    if(!_watchPrefs||!_watchPrefs->searchCount()) return;
-    label(_body,"最近搜索",0,130,_width-90);
-    button(_body,"清除",_width-86,124,86,36,Action::ClearSearchHistory);
-    for(unsigned i=0;i<_watchPrefs->searchCount();++i)
-        button(_body,_watchPrefs->searchAt(i),0,170+i*52,_width,44,Action::RecentSearch,i);
-}
+void BiliBili::renderSearchStart() {paintSearch();}
 void BiliBili::renderCatalog(bool schedule) {
     const auto &m=*_model;
     if(!m.catalog_count) { label(_body,schedule?"暂无更新排期":"暂无热搜",0,14,_width); return; }
@@ -1718,7 +1721,7 @@ void BiliBili::renderLocalHistory() {
     }
 }
 void BiliBili::recordProgress(bool finished) {
-    if(!_watchPrefs||!_model) return;
+    if(!_experience.rememberProgress||!_watchPrefs||!_model) return;
     const auto &m=*_model;
     if(m.media_source!=bili::MediaSource::Video) return;
     if(!_detailBvid[0]||strcmp(_detailBvid,m.selected.bvid)||!m.selected.cid||!std::isfinite(m.position)) return;
@@ -1737,71 +1740,6 @@ void BiliBili::playFollowingPart() {
         if(send(next)) showNotice("正在播放下一分P");
         break;
     }
-}
-void BiliBili::renderComments() {
-    const auto &m=*_model;
-    const bool thread=_view==View::CommentThread;
-    int y=0;
-    if(thread) {
-        char author[104]; snprintf(author,sizeof(author),"楼主 · %s",_threadAuthor);
-        auto *name=label(_body,author,0,4,_width,&hosino_font_20);
-        lv_label_set_long_mode(name,LV_LABEL_LONG_MODE_DOTS);
-        auto *message=label(_body,_threadMessage,0,35,_width);
-        lv_label_set_long_mode(message,LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_update_layout(message);
-        y=lv_obj_get_height(message)+50;
-    } else if(m.watch_extras) {
-        const int cell=(_width-8)/2;
-        button(_body,"热门评论",0,y,cell,40,Action::CommentSort,0,!_commentSort);
-        button(_body,"最新评论",cell+8,y,cell,40,Action::CommentSort,1,_commentSort);
-        y+=50;
-    }
-    if(m.comment_publish) {
-        button(_body,thread?"回复楼主":"发表评论",0,y,_width,46,Action::ComposeComment,0,true);
-        y+=56;
-    }
-    if(!commentPageCurrent()) { label(_body,"点刷新加载评论",0,y+12,_width); return; }
-    for(unsigned i=0;i<m.comment_count;++i) {
-        const auto &comment=m.comments[i];
-        auto *card=lv_obj_create(_body);
-        lv_obj_remove_style_all(card); lv_obj_set_pos(card,0,y);
-        lv_obj_set_size(card,_width,LV_SIZE_CONTENT);
-        lv_obj_set_style_bg_color(card,lv_color_hex(_palette.surface),0);
-        lv_obj_set_style_bg_opa(card,LV_OPA_COVER,0);
-        lv_obj_set_style_radius(card,12,0);
-        lv_obj_set_style_pad_bottom(card,10,0);
-        lv_obj_remove_flag(card,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);
-        auto *author=label(card,comment.author,12,8,_width-136,&hosino_font_14);
-        lv_label_set_long_mode(author,LV_LABEL_LONG_MODE_DOTS);
-        char counts[56]; snprintf(counts,sizeof(counts),"%u 赞 · %u 回复",comment.likes,comment.replies);
-        auto *meta=label(card,counts,_width-126,8,114,&hosino_font_14);
-        lv_obj_set_style_text_color(meta,lv_color_hex(_palette.muted),0);
-        lv_obj_set_style_text_align(meta,LV_TEXT_ALIGN_RIGHT,0);
-        auto *message=label(card,comment.message,12,34,_width-24);
-        lv_label_set_long_mode(message,LV_LABEL_LONG_MODE_WRAP);
-        lv_obj_update_layout(message);
-        int bottom=lv_obj_get_height(message)+42;
-        int imageCount=0;
-        const int width=(_width-42)/4;
-        for(unsigned j=0;j<4;++j) if(trustedPicture(comment.images[j])) {
-            char name[24]; snprintf(name,sizeof(name),"图片 %u",j+1);
-            button(card,name,12+imageCount++*(width+6),bottom,width,32,Action::ExtraImage,16+i*4+j);
-        }
-        if(imageCount) bottom+=39;
-        if(comment.id[0]&&(!thread||m.comment_publish)&&(comment.replies||m.comment_publish)) {
-            char entry[64]="回复";
-            if(!thread) {
-                if(comment.replies) snprintf(entry,sizeof(entry),"查看 %u 条回复",comment.replies);
-                else copyText(entry,sizeof(entry),"查看与回复");
-            }
-            button(card,entry,12,bottom,152,38,
-                   thread?Action::ReplyToComment:Action::OpenCommentThread,i);
-        }
-        lv_obj_update_layout(card);
-        y+=lv_obj_get_height(card)+8;
-    }
-    if(!m.comment_count) { label(_body,thread?"暂无回复":"暂无评论",0,y+12,_width); y+=48; }
-    pageControls(y);
 }
 bool BiliBili::commentPageCurrent() const {
     if(!_model||!_detailBvid[0]||(_view!=View::Comments&&_view!=View::CommentThread)) return false;
@@ -1843,7 +1781,7 @@ void BiliBili::renderDanmakuOptions() {
 int BiliBili::playerPictureHeight() const {
     // The menu, level HUD and progress preview share the same fixed strip.
     // Showing them never changes the decoder or the current picture size.
-    return std::max(1,_height-68);
+    return std::max(1,_height-24-68);
 }
 const char *BiliBili::scaleCaption() const {
     if(_videoScale==HOSINO_VIDEO_FIT) return "缩放·适应";
@@ -1904,7 +1842,7 @@ void BiliBili::renderPlayer() {
     _playerControls=lv_obj_create(_root);
     lv_obj_remove_style_all(_playerControls);
     lv_obj_remove_flag(_playerControls,LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_size(_playerControls,_width,_height-playerPictureHeight());
+    lv_obj_set_size(_playerControls,_width,68);
     lv_obj_set_pos(_playerControls,(_playerWidth-_width)/2,playerPictureHeight());
     lv_obj_set_style_bg_color(_playerControls,lv_color_hex(_palette.background),0);
     lv_obj_set_style_bg_opa(_playerControls,LV_OPA_90,0);
@@ -1937,6 +1875,7 @@ void BiliBili::renderPlayer() {
         auto *item=button(_playerControls,titles[i],x+Gap*i,28,width,40,actions[i],0,i==1);
         if(labels[i]) *labels[i]=lv_obj_get_child(item,0);
     }
+    buildPlayerCounts();
     lv_obj_move_to_index(_levelHud,-1);
     if(_rotation) {
         char text[20]; snprintf(text,sizeof(text),"%d°",_rotation*90); updateText(_rotationLabel,text);
@@ -2000,6 +1939,7 @@ void BiliBili::playerUi() {
     updateText(_qualityLabel,live?"标清":m.media_source==bili::MediaSource::Offline?"离线":m.vod.profile?"清晰":"标清");
     if(_levelHud&&_playerGesture.phase!=HOSINO_GESTURE_ACTIVE&&reached(now,_levelUntil)) lv_obj_add_flag(_levelHud,LV_OBJ_FLAG_HIDDEN);
     updatePlayerMenu(now,current,failed||ended,presentationBusy(_body));
+    syncPlayerCounts(current);
     if(current) updateDanmaku(now);
 }
 void BiliBili::updatePlayerMenu(uint32_t now,bool current,bool terminal,bool busy) {
@@ -2231,9 +2171,49 @@ void BiliBili::updateDanmaku(uint32_t now) {
 }
 void BiliBili::action(Action a,int value) {
     if(!_model) return;
+    if(inlineAction(a,value))return;
+    if(_feedTransition)stopFeedMotion();
     bili::Command cmd; const auto &m=*_model;
     switch(a) {
+    case Action::Preferences: case Action::Preference: case Action::Inbox: case Action::DirectAuthor:
+    case Action::DirectOpen: case Action::DirectCompose: case Action::DirectReview: case Action::DirectSend:
+    case Action::DirectRead: case Action::DirectHistory: case Action::DirectRefresh: case Action::DirectCheck:
+    case Action::DirectResolve: case Action::DirectMedia: case Action::DirectProfile: case Action::DirectNotice:
+    case Action::DirectTools: case Action::DirectIntent:
+        directAction(a,value);break;
+    case Action::CardMenu: showCardActions(value);break;
+    case Action::DismissCard: dismissCardActions();break;
+    case Action::CardLater: case Action::CardAuthor: case Action::CardShare: {
+        if(!_cardActions||_menuIndex<0||static_cast<unsigned>(_menuIndex)>=m.count||_view!=View::Home)break;
+        const auto &selected=m.rows[_menuIndex].video;
+        dismissCardActions();
+        if(a==Action::CardLater){
+            cmd.op=bili::Op::WatchLaterWrite;
+            copyText(cmd.bvid,sizeof(cmd.bvid),selected.bvid);
+            if(!send(cmd))showNotice("请稍后再试");
+        }else if(a==Action::CardAuthor&&selected.author_mid){
+            if(open(View::Author)){_authorMid=selected.author_mid;refresh();}
+        }else if(a==Action::CardShare&&open(View::Share)){
+            _shareSeason=0;
+            snprintf(_extraLink,sizeof(_extraLink),"https://www.bilibili.com/video/%s",selected.bvid);
+        }
+        break;
+    }
+    case Action::Channel:switchFeed(value);break;
+    case Action::Quick:if(_view!=View::Quick)open(View::Quick);break;
+    case Action::ExpandVideo:break;
     case Action::Back:
+        if(_view==View::DirectReview){
+            if(_dm.pending){showNotice("操作正在提交，请稍候");break;}
+            if(!_dm.intent&&!_dm.uncertain){navigate(View::DirectCompose,0);break;}
+            if(returnPage(_dm.uncertain,true)&&_dm.uncertain)_dm.bottom=true;
+            break;
+        }
+        if(_view==View::DirectTools||_view==View::DirectCompose) {
+            if(_view==View::DirectCompose&&_edit)copyText(_dm.draft,sizeof(_dm.draft),lv_textarea_get_text(_edit));
+            returnPage(false,true);break;
+        }
+        if(_cardActions){dismissCardActions();break;}
         if(_view==View::Home&&!_trailSize) { notifyCoreClosed(); return; }
         if(_view==View::CommentComposer&&_edit) {
             copyText(_commentDraft,sizeof(_commentDraft),lv_textarea_get_text(_edit));
@@ -2241,7 +2221,7 @@ void BiliBili::action(Action a,int value) {
         }
         if(_view==View::Player) {
             cmd.op=bili::Op::Stop; if(!send(cmd)) break;
-            _sleepMinutes=0; recordProgress(false);
+            _sleepMinutes=0; recordProgress(false); _detailBookmarkDirty=true;
         }
         if(_view==View::OfflineProgress&&_worker) _worker->offline_cancel.store(true);
         if(_view==View::ActivityComposer&&_edit) copyText(_activityDraft,sizeof(_activityDraft),lv_textarea_get_text(_edit));
@@ -2451,6 +2431,7 @@ void BiliBili::action(Action a,int value) {
             if(comment.id[0]&&open(View::CommentThread)) {
                 copyText(_threadRoot,sizeof(_threadRoot),comment.id);
                 copyText(_threadAuthor,sizeof(_threadAuthor),comment.author);
+                copyText(_threadAvatar,sizeof(_threadAvatar),comment.avatar);
                 copyText(_threadMessage,sizeof(_threadMessage),comment.message);
                 refresh();
             }
@@ -2501,7 +2482,7 @@ void BiliBili::action(Action a,int value) {
     case Action::CatalogSearch:
         if(_view==View::HotSearch&&value>=0&&static_cast<unsigned>(value)<m.catalog_count&&open(View::Videos)) {
             copyText(_query,sizeof(_query),m.catalog[value].detail);
-            if(_watchPrefs) (void)_watchPrefs->rememberSearch(_query);
+            if(_watchPrefs&&_experience.rememberSearch) (void)_watchPrefs->rememberSearch(_query);
             _folder=0; refresh();
         }
         break;
@@ -2546,7 +2527,7 @@ void BiliBili::action(Action a,int value) {
         }
         copyText(_query,sizeof(_query),lv_textarea_get_text(_edit));
         if(!_query[0]) break;
-        if(_watchPrefs) (void)_watchPrefs->rememberSearch(_query);
+        if(_watchPrefs&&_experience.rememberSearch) (void)_watchPrefs->rememberSearch(_query);
         if(open(View::Videos)) { _folder=0; refresh(); }
         break;
     case Action::RecentSearch:
@@ -2554,7 +2535,7 @@ void BiliBili::action(Action a,int value) {
             const char *term=_watchPrefs->searchAt(value);
             if(term&&open(View::Videos)) {
                 copyText(_query,sizeof(_query),term);
-                (void)_watchPrefs->rememberSearch(_query);
+                if(_experience.rememberSearch)(void)_watchPrefs->rememberSearch(_query);
                 _folder=0; refresh();
             }
         }
@@ -2569,20 +2550,22 @@ void BiliBili::action(Action a,int value) {
     case Action::Keyboard:
         if(_edit) {
             if(_view==View::CommentComposer) copyText(_commentDraft,sizeof(_commentDraft),lv_textarea_get_text(_edit));
+            else if(_view==View::DirectCompose) copyText(_dm.draft,sizeof(_dm.draft),lv_textarea_get_text(_edit));
             else if(_view==View::ActivityComposer) copyText(_activityDraft,sizeof(_activityDraft),lv_textarea_get_text(_edit));
             else if(_view==View::ExtraSearch) copyText(_extraQuery,sizeof(_extraQuery),lv_textarea_get_text(_edit));
             else copyText(_query,sizeof(_query),lv_textarea_get_text(_edit));
         }
         _keyboardMode=1-_keyboardMode; _rebuild=true; break;
     case Action::EmotePanel:
-        if(_edit&&(_view==View::CommentComposer||_view==View::ActivityComposer)&&!_commentSerial&&!_interactionSerial) {
+        if(_edit&&(_view==View::CommentComposer||_view==View::ActivityComposer||_view==View::DirectCompose)&&!_commentSerial&&!_interactionSerial) {
             if(_view==View::CommentComposer) copyText(_commentDraft,sizeof(_commentDraft),lv_textarea_get_text(_edit));
+            else if(_view==View::DirectCompose)copyText(_dm.draft,sizeof(_dm.draft),lv_textarea_get_text(_edit));
             else copyText(_activityDraft,sizeof(_activityDraft),lv_textarea_get_text(_edit));
             _showEmotes=!_showEmotes; _rebuild=true;
         }
         break;
     case Action::InsertEmote:
-        if(_edit&&(_view==View::CommentComposer||_view==View::ActivityComposer)&&!_commentSerial&&!_interactionSerial&&value>=0&&value<4)
+        if(_edit&&(_view==View::CommentComposer||_view==View::ActivityComposer||_view==View::DirectCompose)&&!_commentSerial&&!_interactionSerial&&value>=0&&value<4)
             lv_textarea_add_text(_edit,Emotes[value]);
         break;
     case Action::Speech:
@@ -2604,12 +2587,15 @@ void BiliBili::action(Action a,int value) {
             case bili::BiliMenuItem::Search: open(View::SearchStart); break;
             case bili::BiliMenuItem::Offline: if(open(View::Offline)) refresh(); break;
             case bili::BiliMenuItem::History: if(open(View::History)) refresh(); break;
-            case bili::BiliMenuItem::Settings: open(View::WearSettings); break;
+            case bili::BiliMenuItem::Settings: open(View::Preferences); break;
             default: break;
         }
         break;
     case Action::WearTheme:
-        if(_view==View::WearSettings&&_smallScreen.setTheme(static_cast<bili::BiliTheme>((static_cast<unsigned>(_smallScreen.theme())+1)%3))) {
+        if((_view==View::WearSettings||_view==View::Profile)&&_smallScreen.setTheme(
+            _view==View::Profile?(dayMode()?bili::BiliTheme::Night:bili::BiliTheme::Day):
+            static_cast<bili::BiliTheme>((static_cast<unsigned>(_smallScreen.theme())+1)%static_cast<unsigned>(bili::BiliTheme::Count)))) {
+            if(_view==View::Profile&&_smallScreen.save()!=ESP_OK)showNotice("主题保存失败");
             _palette=bili::BiliSmallScreenPrefs::palette(_smallScreen.theme());
             lv_obj_set_style_bg_color(lv_screen_active(),lv_color_hex(_palette.background),0);
             _rebuild=true;
@@ -2630,6 +2616,7 @@ void BiliBili::action(Action a,int value) {
         if(value<0||static_cast<unsigned>(value)>=m.count) break;
         const auto &video=m.rows[value].video;
         const View origin=_view;
+        primeBiliDetail(value);
         if(!video.bvid[0]||!open(View::Detail)) break;
         if(origin!=View::Videos) _folder=0;
         _resumePosition=origin==View::History?video.resume_seconds:0;
@@ -2644,7 +2631,7 @@ void BiliBili::action(Action a,int value) {
         break;
     }
     case Action::Play: case Action::PlayFromStart:
-        if(_view!=View::Detail||!_detailBvid[0]||strcmp(_detailBvid,m.selected.bvid)||_trailSize>=sizeof(_trail)/sizeof(_trail[0])) break;
+        if(_view!=View::Detail||_waitingFor||!_detailBvid[0]||strcmp(_detailBvid,m.selected.bvid)||_trailSize>=sizeof(_trail)/sizeof(_trail[0])) break;
         cmd.op=bili::Op::Play;copyText(cmd.bvid,sizeof(cmd.bvid),m.selected.bvid);
         cmd.cid=_resumeCid?_resumeCid:m.selected.cid;
         cmd.position=a==Action::Play?_resumePosition:0;

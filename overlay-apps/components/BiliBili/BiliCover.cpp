@@ -17,7 +17,7 @@ namespace esp_brookesia::apps::bili {
 namespace {
 constexpr int64_t RequestBudgetUs=2000000, FailureCooldownUs=30000000;
 // HOST_COVER_URL_BEGIN
-static bool coverUrl(const char *source,char *out,size_t capacity) {
+static bool coverUrl(const char *source,char *out,size_t capacity,bool feed=false) {
     if(!source||!out||strnlen(source,CoverStore::UrlCapacity)>=CoverStore::UrlCapacity) return false;
     static constexpr const char *hosts[]={"https://i0.hdslb.com/","https://i1.hdslb.com/","https://i2.hdslb.com/"};
     const char *path=nullptr;size_t prefix=0;
@@ -31,12 +31,77 @@ static bool coverUrl(const char *source,char *out,size_t capacity) {
     if(strstr(path,"//")||strstr(path,"/../")||strstr(path,"/./")||!length||path[length-1]=='/') return false;
     const char *extension=strrchr(path,'.');
     if(!extension||(strcmp(extension,".jpg")&&strcmp(extension,".jpeg")&&strcmp(extension,".png"))) return false;
-    static constexpr char suffix[]="@128w_72h_1c.jpg";
+    const char *suffix=feed?"@224w_126h_1c.jpg":"@128w_72h_1c.jpg";
+    const size_t extra=strlen(suffix)+1;
     const size_t n=prefix+length;
-    if(n+sizeof(suffix)>capacity) return false;
-    memcpy(out,source,n);memcpy(out+n,suffix,sizeof(suffix));return true;
+    if(n+extra>capacity) return false;
+    memcpy(out,source,n);memcpy(out+n,suffix,extra);return true;
 }
 // HOST_COVER_URL_END
+// Portraits arrive as // URLs, http URLs or already-sized CDN thumbnails.
+// Canonicalize the cache key, discard only a safe CDN suffix and always
+// rebuild a square JPEG request. Never relax the video cover allow-list.
+static bool avatarUrl(const char *source,char *out,size_t capacity,bool sized=false) {
+    if(!source||!out||strnlen(source,CoverStore::UrlCapacity)>=CoverStore::UrlCapacity) return false;
+    const char *relative=source;
+    if(!strncmp(relative,"https://",8)) relative+=6;
+    else if(!strncmp(relative,"http://",7)) relative+=5;
+    const char *host="//i0.hdslb.com";
+    if(!strncmp(relative,"//",2)) {
+        if(strncmp(relative,"//i",3)||relative[3]<'0'||relative[3]>'2'||strncmp(relative+4,".hdslb.com/",11)) return false;
+        host=relative;
+        relative+=14;
+    }
+    if(strncmp(relative,"/bfs/",5)||strstr(relative,"//")||strstr(relative,"..")||strstr(relative,"/./")) return false;
+    const char *suffix=strchr(relative,'@');
+    const char *end=suffix?suffix:relative+strlen(relative);
+    if(suffix&&!suffix[1])return false;
+    const char *dot=nullptr;
+    for(const char *p=relative;*p;++p) {
+        if(p==suffix)continue;
+        if(*p=='/'&&p<end){dot=nullptr;continue;}
+        if(*p=='.'&&p<end)dot=p;
+        if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||strchr("._-",*p))) return false;
+    }
+    if(!dot||dot[-1]=='/')return false;
+    bool known=false;
+    for(const char *ext:{".jpg",".jpeg",".png",".webp",".gif",".avif"}) {
+        if(static_cast<size_t>(end-dot)==strlen(ext)&&!strncasecmp(dot,ext,strlen(ext))){known=true;break;}
+    }
+    if(!known)return false;
+    const int n=snprintf(out,capacity,"https:%.14s%.*s%s",host,int(end-relative),relative,sized?"@64w_64h_1c.jpg":"");
+    return n>0&&static_cast<size_t>(n)<capacity;
+}
+// Count live buffers, not cache entries. A UI lease may outlive the store,
+// and an offline downloader can own a separate CoverStore at the same time.
+std::atomic<unsigned> liveFeed{0};
+static uint8_t *reserveFeed() {
+    constexpr unsigned caps=MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT;
+    if(heap_caps_get_free_size(caps)<1024*1024) return nullptr;
+    auto n=liveFeed.load();
+    do {
+        if(n>=CoverStore::FeedLimit) return nullptr;
+    } while(!liveFeed.compare_exchange_weak(n,n+1));
+    auto *memory=static_cast<uint8_t *>(heap_caps_aligned_alloc(16,CoverImage::FeedBytes,caps));
+    if(!memory) liveFeed.fetch_sub(1);
+    return memory;
+}
+static void freeFeed(const uint8_t *p) {
+    if(!p) return;
+    heap_caps_free(const_cast<uint8_t *>(p));
+    liveFeed.fetch_sub(1);
+}
+static void makeSmall(uint8_t *dst,const uint8_t *src) {
+    static_assert(CoverImage::FeedWidth*4==CoverImage::Width*7 &&
+                  CoverImage::FeedHeight*4==CoverImage::Height*7);
+    auto *out=reinterpret_cast<uint16_t *>(dst);
+    const auto *in=reinterpret_cast<const uint16_t *>(src);
+    for(unsigned y=0;y<CoverImage::Height;++y) {
+        const auto *row=in+((2*y+1)*7/8)*CoverImage::FeedWidth;
+        for(unsigned x=0;x<CoverImage::Width;++x)
+            *out++=row[(2*x+1)*7/8];
+    }
+}
 struct Activity {
     const std::atomic<uint32_t> *epoch;
     const std::atomic<bool> *disabled;
@@ -102,16 +167,20 @@ static bool receive(esp_http_client_handle_t http,Activity &a,ResponseHeaders &h
 }
 // HOST_COVER_TRANSFER_END
 static CoverPtr fetch(const char *raw,Activity &activity,size_t &receivedBytes,
-                      esp_http_client_handle_t &http,char (&origin)[24]) {
+                      esp_http_client_handle_t &http,char (&origin)[24],uint8_t *feed=nullptr,bool avatar=false) {
     receivedBytes=0;
     char url[CoverStore::UrlCapacity+32];
-    if(!coverUrl(raw,url,sizeof(url))||!current(&activity)) return {};
+    if(!current(&activity)||!(avatar?avatarUrl(raw,url,sizeof(url),true):coverUrl(raw,url,sizeof(url),feed!=nullptr))) return {};
+    const unsigned width=avatar?CoverImage::AvatarSize:feed?CoverImage::FeedWidth:CoverImage::Width;
+    const unsigned height=avatar?CoverImage::AvatarSize:feed?CoverImage::FeedHeight:CoverImage::Height;
+    const unsigned byteCount=avatar?CoverImage::AvatarBytes:CoverImage::Bytes;
+    const size_t limit=feed?CoverStore::FeedCompressedLimit:CoverStore::CompressedLimit;
     const size_t originLength=strchr(url+8,'/')-url; // coverUrl has validated the full URL.
     if(originLength>=sizeof(origin))return {};
     if(http&&(strlen(origin)!=originLength||strncmp(url,origin,originLength))) {
         esp_http_client_cleanup(http);http=nullptr;
     }
-    auto *compressed=static_cast<uint8_t *>(heap_caps_malloc(CoverStore::CompressedLimit,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+    auto *compressed=static_cast<uint8_t *>(heap_caps_malloc(limit,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!compressed) return {};
     ResponseHeaders headers;
     esp_http_client_config_t config{};
@@ -132,7 +201,7 @@ static CoverPtr fetch(const char *raw,Activity &activity,size_t &receivedBytes,
         // The CDN handle never carries the bridge's Authorization header.
         headers={};
         if(!reused||(esp_http_client_set_url(http,url)==ESP_OK&&esp_http_client_set_user_data(http,&headers)==ESP_OK))
-            received=receive(http,activity,headers,compressed,CoverStore::CompressedLimit,size);
+            received=receive(http,activity,headers,compressed,limit,size);
         receivedBytes=size;
         if(received&&esp_http_client_set_user_data(http,nullptr)==ESP_OK)break;
         esp_http_client_cleanup(http);http=nullptr;
@@ -150,14 +219,22 @@ static CoverPtr fetch(const char *raw,Activity &activity,size_t &receivedBytes,
             const auto probe=ops->decode(decoder,&input,&output);
             esp_video_codec_frame_info_t info{};
             if(probe==ESP_VC_ERR_BUF_NOT_ENOUGH&&ops->get_frame_info(decoder,&info)==ESP_VC_ERR_OK&&
-               info.res.width==CoverImage::Width&&info.res.height==CoverImage::Height&&current(&activity)) {
+               info.res.width==width&&info.res.height==height&&current(&activity)) {
                 auto *object=static_cast<CoverImage *>(heap_caps_calloc(1,sizeof(CoverImage),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
-                auto *pixels=static_cast<uint8_t *>(heap_caps_aligned_alloc(16,CoverImage::Bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
+                auto *pixels=static_cast<uint8_t *>(heap_caps_aligned_alloc(16,byteCount,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
                 if(object&&pixels) {
-                    ::new(object) CoverImage;object->pixels=pixels;
-                    output.data=pixels;output.size=CoverImage::Bytes;
+                    ::new(object) CoverImage;
+                    if(avatar)object->avatar=pixels;else object->pixels=pixels;
+                    output.data=feed?feed:pixels;
+                    output.size=feed?CoverImage::FeedBytes:byteCount;
                     const auto result=ops->decode(decoder,&input,&output);
-                    if(result==ESP_VC_ERR_OK&&output.decoded_size==CoverImage::Bytes&&input.consumed==size&&current(&activity)) image=CoverPtr(object);
+                    if(result==ESP_VC_ERR_OK&&output.decoded_size==output.size&&input.consumed==size&&current(&activity)) {
+                        if(feed) {
+                            makeSmall(pixels,feed);
+                            object->feed=feed;
+                        }
+                        image=CoverPtr(object);
+                    }
                     else delete object;
                 } else {heap_caps_free(object);heap_caps_free(pixels);}
             }
@@ -168,7 +245,11 @@ static CoverPtr fetch(const char *raw,Activity &activity,size_t &receivedBytes,
 }
 } // namespace
 
-CoverImage::~CoverImage() {heap_caps_free(const_cast<uint8_t *>(pixels));}
+CoverImage::~CoverImage() {
+    freeFeed(feed);
+    heap_caps_free(const_cast<uint8_t *>(pixels));
+    heap_caps_free(const_cast<uint8_t *>(avatar));
+}
 void CoverImage::operator delete(void *p) noexcept {heap_caps_free(p);}
 void CoverStore::operator delete(void *p) noexcept {heap_caps_free(p);}
 std::unique_ptr<CoverStore> CoverStore::create() {
@@ -184,83 +265,148 @@ void CoverStore::closeHttp() {
     _http=nullptr;
 }
 bool CoverStore::desired(const char *const *urls,size_t count) {
-    if((count&&!urls)||count>VisibleLimit||xSemaphoreTake(_mutex,0)!=pdTRUE) return false;
-    char wanted[VisibleLimit][UrlCapacity]{};size_t n=0;
-    for(size_t i=0;i<count;++i) {
-        char target[UrlCapacity+32];if(!coverUrl(urls[i],target,sizeof(target))) continue;
-        bool duplicate=false;for(size_t j=0;j<n;++j) if(!strcmp(wanted[j],urls[i])) duplicate=true;
-        if(!duplicate) {strlcpy(wanted[n++],urls[i],UrlCapacity);}
-    }
-    bool changed=_disabled.load()||n!=_wantedCount;
-    for(size_t i=0;i<n&&!changed;++i) changed=strcmp(wanted[i],_wanted[i])!=0;
-    if(changed) {
-        bool keep=false;
-        if(_loadingSlot>=0) for(size_t i=0;i<n;++i)
-            if(!strcmp(wanted[i],_entries[_loadingSlot].url)){keep=true;break;}
-        // Adjacent scroll positions usually share several covers. Let an
-        // in-flight image finish while its own row is still wanted.
-        if(!keep) _epoch.fetch_add(1);
-        memcpy(_wanted,wanted,sizeof(wanted));_wantedCount=n;
-    }
+    return desired(urls,count,nullptr,0);
+}
+bool CoverStore::desired(const char *const *urls,size_t count,const char *const *avatars,size_t avatarCount) {
+    if((count&&!urls)||count>VisibleLimit||(avatarCount&&!avatars)||avatarCount>AvatarLimit||
+       xSemaphoreTake(_mutex,0)!=pdTRUE) return false;
+    // Submit both viewports atomically. Only one short URL scratch buffer is
+    // needed on the GUI stack, independent of the number of visible rows.
+    bool keep=false;
+    const auto assign=[&](const char *const *input,size_t total,bool portrait) {
+        size_t n=0;
+        auto *rows=_wanted+(portrait?VisibleLimit:0);
+        for(size_t i=0;i<total;++i) {
+            char target[UrlCapacity+32];
+            if(!(portrait?avatarUrl(input[i],target,UrlCapacity):coverUrl(input[i],target,sizeof(target))))continue;
+            const char *key=portrait?target:input[i];
+            bool duplicate=false;
+            for(size_t j=0;j<n;++j)if(!strcmp(rows[j],key)){duplicate=true;break;}
+            if(duplicate)continue;
+            strlcpy(rows[n++],key,UrlCapacity);
+            if(_loadingSlot>=0&&(static_cast<size_t>(_loadingSlot)>=Slots)==portrait&&
+               !strcmp(key,_entries[_loadingSlot].url))keep=true;
+        }
+        return n;
+    };
+    _wantedCount=assign(urls,count,false);
+    _wantedAvatars=assign(avatars,avatarCount,true);
+    if(_loadingSlot>=0&&!keep)_epoch.fetch_add(1);
     _disabled.store(false);xSemaphoreGive(_mutex);return true;
 }
 CoverPtr CoverStore::copy(const char *url) {
     if(!url||strnlen(url,UrlCapacity)>=UrlCapacity||xSemaphoreTake(_mutex,0)!=pdTRUE) return {};
     CoverPtr result;
-    for(auto &entry:_entries) if(entry.image&&!strcmp(entry.url,url)) {entry.touched=++_clock;result=entry.image;break;}
+    for(size_t i=0;i<Slots;++i) {
+        auto &entry=_entries[i];
+        if(entry.image&&!strcmp(entry.url,url)) {entry.touched=++_clock;result=entry.image;break;}
+    }
+    xSemaphoreGive(_mutex);return result;
+}
+CoverPtr CoverStore::copyAvatar(const char *url) {
+    char key[UrlCapacity];
+    if(!avatarUrl(url,key,sizeof(key))||xSemaphoreTake(_mutex,0)!=pdTRUE)return {};
+    CoverPtr result;
+    for(size_t i=Slots;i<Slots+AvatarSlots;++i) {
+        auto &entry=_entries[i];
+        if(entry.image&&!strcmp(entry.url,key)) {entry.touched=++_clock;result=entry.image;break;}
+    }
     xSemaphoreGive(_mutex);return result;
 }
 void CoverStore::disable() {_disabled.store(true);_epoch.fetch_add(1);}
 bool CoverStore::service(bool (*active)(void *),void *context,void (*beforeFetch)(void *)) {
     if(xSemaphoreTake(_mutex,0)!=pdTRUE) return false;
     if(_disabled.load()) {
-        _wantedCount=0;
+        _wantedCount=_wantedAvatars=0;
+        _avatarTurn=false;
         xSemaphoreGive(_mutex);closeHttp();return false;
     }
     if(!active||!active(context)) {xSemaphoreGive(_mutex);return false;}
     const int64_t now=esp_timer_get_time();int chosen=-1;char url[UrlCapacity]{};
-    for(size_t i=0;i<_wantedCount&&!url[0];++i) {
-        bool ready=false;int existing=-1;
-        for(size_t j=0;j<Slots;++j) if(!strcmp(_entries[j].url,_wanted[i])) {
-            existing=static_cast<int>(j);ready=_entries[j].image||now<_entries[j].retry_after;break;
+    const bool preferFeed=_preferFeed.load();
+    const auto wanted=[&](const Entry &e,bool portrait) {
+        const auto *rows=_wanted+(portrait?VisibleLimit:0);
+        const size_t n=portrait?_wantedAvatars:_wantedCount;
+        for(size_t k=0;k<n;++k) if(!strcmp(rows[k],e.url)) return true;
+        return false;
+    };
+    // Portraits cannot evict covers. Share the socket and alternate when
+    // both kinds still have work, even when a request failed or was stale.
+    for(unsigned pass=0;pass<2&&chosen<0;++pass) {
+        const bool portrait=pass?!_avatarTurn:_avatarTurn;
+        const size_t first=portrait?Slots:0,end=portrait?Slots+AvatarSlots:Slots;
+        const size_t n=portrait?_wantedAvatars:_wantedCount;
+        const auto *rows=_wanted+(portrait?VisibleLimit:0);
+        for(size_t i=0;i<n&&chosen<0;++i) {
+            bool ready=false;
+            int victim=-1;
+            for(size_t j=first;j<end;++j) {
+                const auto &e=_entries[j];
+                if(!strcmp(e.url,rows[i])) {
+                    ready=(e.image&&(portrait||!preferFeed||e.image->feed||e.feedAttempted))||now<e.retry_after;
+                    victim=static_cast<int>(j);
+                    break;
+                }
+                if((e.image&&e.image.use_count()!=1)||wanted(e,portrait))continue;
+                if(victim<0||!e.url[0]||e.touched<_entries[victim].touched)victim=static_cast<int>(j);
+            }
+            if(!ready&&victim>=0) {chosen=victim;strlcpy(url,rows[i],sizeof(url));}
         }
-        if(ready) continue;
-        if(existing>=0) chosen=existing;
-        else for(size_t j=0;j<Slots;++j) {
-            if(_entries[j].image&&_entries[j].image.use_count()!=1) continue;
-            const auto rank=[&](size_t slot) {
-                if(!_entries[slot].url[0]) return 0;
-                for(size_t k=0;k<_wantedCount;++k) if(!strcmp(_entries[slot].url,_wanted[k])) return 2;
-                return 1;
-            };
-            if(chosen<0||rank(j)<rank(chosen)||(rank(j)==rank(chosen)&&_entries[j].touched<_entries[chosen].touched)) chosen=static_cast<int>(j);
-            if(!_entries[j].url[0]) break;
-        }
-        if(chosen>=0) strlcpy(url,_wanted[i],sizeof(url));
     }
     if(chosen<0||!url[0]) {xSemaphoreGive(_mutex);closeHttp();return false;}
-    // Reserve/evict BEFORE allocating: pinned images are never overwritten and
-    // the fixed slot count bounds retained RGB565 memory across page changes.
-    _entries[chosen]=Entry{};strlcpy(_entries[chosen].url,url,UrlCapacity);
+    const bool portrait=static_cast<size_t>(chosen)>=Slots;
+    _avatarTurn=!portrait;
+    const bool high=preferFeed&&!portrait;
+    // Keep the old 128px lease installed until its replacement is ready.
+    // No published buffer is ever edited in place.
+    const bool upgrading=high&&_entries[chosen].image&&!strcmp(_entries[chosen].url,url);
+    if(!upgrading) {
+        _entries[chosen]=Entry{};
+        strlcpy(_entries[chosen].url,url,UrlCapacity);
+    }
+    if(high&&liveFeed.load()>=FeedLimit) {
+        Entry *victim=nullptr;
+        for(auto &e:_entries) {
+            if(!e.image||!e.image->feed||e.image.use_count()!=1||wanted(e,false)) continue;
+            if(!victim||e.touched<victim->touched) victim=&e;
+        }
+        if(victim) *victim=Entry{};
+    }
     _entries[chosen].touched=++_clock;
     _loadingSlot=chosen;
     const uint32_t epoch=_epoch.load();xSemaphoreGive(_mutex);
     Activity activity{&_epoch,&_disabled,epoch,active,context,esp_timer_get_time()+RequestBudgetUs};
     size_t receivedBytes=0;
     if(beforeFetch) beforeFetch(context);
-    CoverPtr image=fetch(url,activity,receivedBytes,_http,_origin);
+    CoverPtr image;
+    if(high&&current(&activity)) {
+        if(auto *feed=reserveFeed()) {
+            image=fetch(url,activity,receivedBytes,_http,_origin,feed);
+            if(!image) freeFeed(feed);
+        }
+    }
+    // A bad/oversized JPEG, a rejected dimension or PSRAM pressure falls back
+    // once, using the same cancellation token and original time budget.
+    if(!image&&!upgrading&&current(&activity)) {
+        size_t bytes=0;
+        image=fetch(url,activity,bytes,_http,_origin,nullptr,portrait);
+        receivedBytes+=bytes;
+    }
     // Never publish stale work after disable/page change/queued playback.
     const bool publish=eligible(activity);
-    ESP_LOGI("bili_cover","COVER status=%s bytes=%u elapsed_ms=%lld",
+    ESP_LOGI("bili_cover","COVER status=%s bytes=%u elapsed_ms=%lld width=%u",
         image?"ready":publish?"failed":"cancelled",static_cast<unsigned>(receivedBytes),
-        static_cast<long long>((esp_timer_get_time()-(activity.deadline-RequestBudgetUs))/1000));
+        static_cast<long long>((esp_timer_get_time()-(activity.deadline-RequestBudgetUs))/1000),
+        image?(portrait?CoverImage::AvatarSize:image->feed?CoverImage::FeedWidth:CoverImage::Width):0u);
     if(xSemaphoreTake(_mutex,pdMS_TO_TICKS(10))!=pdTRUE) return false;
     _loadingSlot=-1;
-    if(publish&&_epoch.load()==epoch&&!_disabled.load()&&!strcmp(_entries[chosen].url,url)) {
-        _entries[chosen].image=std::move(image);
+    const bool valid=publish&&_epoch.load()==epoch&&!_disabled.load()&&!strcmp(_entries[chosen].url,url);
+    if(valid) {
+        if(image||!upgrading) _entries[chosen].image=std::move(image);
+        _entries[chosen].feedAttempted=high;
         _entries[chosen].retry_after=_entries[chosen].image?0:esp_timer_get_time()+FailureCooldownUs;
-    } else if(!strcmp(_entries[chosen].url,url)) _entries[chosen]=Entry{};
-    const bool result=static_cast<bool>(_entries[chosen].image);
+    } else if(!upgrading&&!strcmp(_entries[chosen].url,url)) _entries[chosen]=Entry{};
+    const bool result=valid&&static_cast<bool>(_entries[chosen].image);
     xSemaphoreGive(_mutex);return result;
 }
 } // namespace esp_brookesia::apps::bili

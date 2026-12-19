@@ -26,6 +26,7 @@ from bili import BiliClient
 from catalog import get_anime_schedule, get_hot_search
 from common import ApiError, page, private_directory, private_read, require
 from danmaku import get_danmaku
+from direct_messages import DM_ROUTES, DirectMessages
 from extras import EXTRA_ACCOUNT_ROUTES, EXTRA_ROUTES, ExtraFeatures
 from interactions import ACTION_ROUTES, VIDEO_INTERACTIONS, Interactions
 from live_playback import LiveManager, ROUTE as LIVE_PLAYBACK
@@ -34,7 +35,7 @@ from playback import PlaybackManager
 from watch import WATCH_ACCOUNT_POST_ROUTES, WATCH_ACCOUNT_ROUTES, WATCH_ROUTES, WatchFeatures
 
 VERSION = "0.1.0"
-ACCOUNT_ROUTES = WATCH_ACCOUNT_ROUTES | EXTRA_ACCOUNT_ROUTES | ACTION_ROUTES | {
+ACCOUNT_ROUTES = WATCH_ACCOUNT_ROUTES | EXTRA_ACCOUNT_ROUTES | ACTION_ROUTES | DM_ROUTES | {
     "/v1/auth/qr", "/v1/auth/logout", "/v1/me", "/v1/folders", "/v1/favorites", "/v1/favorite"
 }
 
@@ -77,6 +78,7 @@ class Application:
         self.state_dir = private_directory(state_dir)
         self.client = client or BiliClient(self.state_dir / "cookies.json")
         self.watch = WatchFeatures(self.client)
+        self.dm = DirectMessages(self.client, self.watch, self.state_dir)
         self.extras = ExtraFeatures(self.client, self.watch)
         self.interactions = Interactions(self.client)
         work = private_directory(self.state_dir / "work")
@@ -92,6 +94,7 @@ class Application:
                     "account_logged_in": client.verified_logged_in,
                     "capabilities": {"adaptive_video_fps": True, "native_video_aspect": True,
                                      "vod_stream_options": True, "vod_fast_control": True, "comment_publish": True,
+                                     "direct_messages": True, "dm_settings": True, "dm_recall": True,
                                      "watch_extras": True, "video_interactions": list(VIDEO_INTERACTIONS),
                                      "offline_download": True, "offline_stream_options": True, "live_playback": True}}
         if method == "GET" and path == "/v1/feed":
@@ -108,10 +111,16 @@ class Application:
             return get_anime_schedule(query)
         if path in WATCH_ROUTES:
             return self.watch.dispatch(method, path, query, body)
+        if path in DM_ROUTES:
+            return self.dm.dispatch(method, path, query, body)
         if path in EXTRA_ROUTES:
             return self.extras.dispatch(method, path, query, body)
         if path in ACTION_ROUTES:
-            return self.interactions.dispatch(method, path, query, body)
+            result = self.interactions.dispatch(method, path, query, body)
+            if method == "POST" and "bvid" in body:
+                with client.lock:
+                    client.cache.pop(("detail", body["bvid"]), None)
+            return result
         if path == "/v1/offline" or path.startswith("/v1/offline/"):
             return self.offline.dispatch(method, path, query, body)
         if method == "POST" and path == "/v1/auth/qr":

@@ -39,6 +39,20 @@ if(HOSINO_CODEX_WATCH)
     endif()
 endif()
 
+# Keep the UI in the current factory partition, without slowing the shared
+# video decoder or display. Some app targets register after main.
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    function(hosino_compact_ui)
+        foreach(ui_component HosinoConsole CodexWatch Settings BiliBili MusicPlayer)
+            idf_component_get_property(ui_lib ${ui_component} COMPONENT_LIB)
+            if(TARGET ${ui_lib})
+                target_compile_options(${ui_lib} PRIVATE -Os)
+            endif()
+        endforeach()
+    endfunction()
+    cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL hosino_compact_ui)
+endif()
+
 if(HOSINO_TE_GPIO_PROBE OR HOSINO_TE_SYNC OR HOSINO_TE_STOCK_SINGLE)
     target_sources(${COMPONENT_LIB} PRIVATE "hosino_te_gpio_probe.c")
 endif()

@@ -1,0 +1,26 @@
+[Unit]
+Description=Hongguo catalogue and short drama gateway for one paired watch
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=hosino
+Group=hosino
+WorkingDirectory=/opt/hosino-drama
+ExecStart=/usr/bin/python3 -B hongguo_bridge/gateway.py --stock --port 18797 --token-file /etc/hosino/media-token --state /var/lib/hosino-hongguo --library /srv/hosino-drama
+StateDirectory=hosino-hongguo
+StateDirectoryMode=0700
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+UMask=0077
+MemoryMax=300M
+CPUQuota=100%
+Nice=5
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -10,9 +10,65 @@
 #include "phone/private/esp_brookesia_phone_utils.hpp"
 #include "esp_brookesia_app_launcher.hpp"
 #include "esp_brookesia_app_launcher_icon.hpp"
+#include <cstring>
 
 using namespace std;
 using namespace esp_brookesia::gui;
+
+namespace {
+
+// Each icon is already at desktop size. LVGL can blend the RGB565 pixels and
+// adjacent A8 plane directly from flash, including the antialiased shadow.
+struct HomeArtwork {
+    const char *name;
+    lv_image_dsc_t image;
+};
+
+template<size_t Size>
+constexpr lv_image_dsc_t descriptor(const uint8_t (&pixels)[Size])
+{
+    constexpr int side = 96;
+    static_assert(Size == side * side * 3);
+    lv_image_dsc_t image{};
+    image.header.magic = LV_IMAGE_HEADER_MAGIC;
+    image.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    image.header.w = side;
+    image.header.h = side;
+    image.header.stride = side * 2;
+    image.data_size = Size;
+    image.data = pixels;
+    return image;
+}
+
+#include "hosino_home_icons.inc"
+static_assert(sizeof(art) / sizeof(*art) == 26);
+lv_point_t launch_center{};
+int launch_id = -1;
+uint32_t launch_tick = 0;
+
+} // namespace
+
+// Capture the tile centre before switching screens. An edge tap should not
+// move the opening image away from its position in the grid.
+extern "C" bool hosino_take_launch_center(int id, lv_point_t *point)
+{
+    const bool valid = id == launch_id && lv_tick_elaps(launch_tick) < 1500;
+    launch_id = -1;
+    if (valid) *point = launch_center;
+    return valid;
+}
+
+// The launch transition uses the same descriptor as the grid. Apps supplied
+// by other builds retain their own image and recolor settings.
+extern "C" const lv_image_dsc_t *hosino_home_icon(const char *name)
+{
+    if (name) {
+        for (const auto &entry : art) {
+            if (std::strcmp(entry.name, name) == 0) return &entry.image;
+        }
+    }
+    return nullptr;
+}
 
 namespace esp_brookesia::systems::phone {
 
@@ -28,6 +84,10 @@ AppLauncherIcon::AppLauncherIcon(base::Context &core, const Info &info, const Da
     _icon_image_obj(nullptr),
     _name_label(nullptr)
 {
+    if (const auto *image = hosino_home_icon(_info.name)) {
+        _info.image = StyleImage::IMAGE(image);
+        _info.image.recolor.opacity = LV_OPA_TRANSP;
+    }
 }
 
 AppLauncherIcon::~AppLauncherIcon()
@@ -94,6 +154,16 @@ bool AppLauncherIcon::begin(lv_obj_t *parent, AppLauncher *swipe_launcher)
     // Name
     lv_obj_add_style(name_label.get(), _system_context.getDisplay().getCoreContainerStyle(), 0);
     lv_label_set_text_static(name_label.get(), _info.name);
+    lv_obj_set_style_text_letter_space(name_label.get(), 1, 0);
+    lv_obj_set_style_text_align(name_label.get(), LV_TEXT_ALIGN_CENTER, 0);
+    if (swipe_launcher) {
+        // Increase contrast on light areas without tinting the picture itself.
+        // Horizontal padding keeps the flex column height and icon y unchanged.
+        lv_obj_set_style_pad_hor(name_label.get(), 6, LV_PART_MAIN);
+        lv_obj_set_style_radius(name_label.get(), 6, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(name_label.get(), lv_color_hex(0x09111E), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(name_label.get(), 145, LV_PART_MAIN);
+    }
 
     /* Save objects */
     _main_obj = main_obj;
@@ -228,6 +298,13 @@ void AppLauncherIcon::onIconTouchEventCallback(lv_event_t *event)
             // Give the incoming app its PSRAM before its start callback allocates.
             // If it stays on the desktop, the idle cache timer will rebuild.
             icon->_swipe_launcher->resetPageCache();
+        }
+        {
+            lv_area_t tile;
+            lv_obj_get_coords(icon_image_obj, &tile);
+            launch_center = {(tile.x1 + tile.x2 + 1) / 2, (tile.y1 + tile.y2 + 1) / 2};
+            launch_tick = lv_tick_get();
+            launch_id = icon->_info.id;
         }
         app_event_data.id = icon->_info.id;
         ESP_UTILS_CHECK_FALSE_EXIT(icon->_system_context.sendAppEvent(&app_event_data), "Send app event failed");

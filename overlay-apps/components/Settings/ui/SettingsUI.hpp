@@ -5,23 +5,38 @@
 
 namespace esp_brookesia::apps::settings_ui {
 
-static constexpr lv_coord_t PAGE_HEADER_HEIGHT = 56;
-static constexpr lv_coord_t PAGE_HORIZONTAL_MARGIN = 40;
-static constexpr lv_coord_t CONTENT_TOP_GAP = 12;
-static constexpr lv_coord_t CONTENT_BOTTOM_MARGIN = 40;
-static constexpr lv_coord_t ROW_HEIGHT = 66;
+static constexpr lv_coord_t PAGE_HEADER_HEIGHT = 62;
+static constexpr lv_coord_t PAGE_HORIZONTAL_MARGIN = 18;
+static constexpr lv_coord_t CONTENT_TOP_GAP = 6;
+static constexpr lv_coord_t CONTENT_BOTTOM_MARGIN = 18;
+static constexpr lv_coord_t ROW_HEIGHT = 62;
 static constexpr lv_coord_t CONTROL_PANEL_HEIGHT = 116;
 static constexpr int ROUND_SCREEN_TOLERANCE = 8;
 static constexpr int ROUND_HORIZONTAL_MARGIN_PERCENT = 15;
 static constexpr int ROUND_HEADER_TOP_PERCENT = 10;
 
-static constexpr uint32_t COLOR_BACKGROUND = 0x000000;
-static constexpr uint32_t COLOR_SURFACE = 0x242426;
-static constexpr uint32_t COLOR_SURFACE_PRESSED = 0x343438;
-static constexpr uint32_t COLOR_BORDER = 0x3A3A3C;
-static constexpr uint32_t COLOR_PRIMARY_TEXT = 0xFFFFFF;
-static constexpr uint32_t COLOR_SECONDARY_TEXT = 0xA7A7AD;
-static constexpr uint32_t COLOR_ACCENT = 0x00BFFF;
+static constexpr uint32_t COLOR_BACKGROUND = 0x090a0e;
+static constexpr uint32_t COLOR_SURFACE = 0x1b1d23;
+static constexpr uint32_t COLOR_SURFACE_PRESSED = 0x303541;
+static constexpr uint32_t COLOR_BORDER = 0x30313a;
+static constexpr uint32_t COLOR_PRIMARY_TEXT = 0xf5f6fa;
+static constexpr uint32_t COLOR_SECONDARY_TEXT = 0xa2a6b3;
+static constexpr uint32_t COLOR_ACCENT = 0x4285ff;
+
+inline void style_switch(lv_obj_t *sw)
+{
+    lv_obj_set_size(sw, 52, 30);
+    lv_obj_set_style_radius(sw, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0x464954), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(COLOR_ACCENT), static_cast<lv_style_selector_t>(LV_PART_INDICATOR) | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_opa(sw, LV_OPA_COVER, static_cast<lv_style_selector_t>(LV_PART_INDICATOR) | LV_STATE_CHECKED);
+    lv_obj_set_style_pad_all(sw, -3, LV_PART_KNOB);
+    lv_obj_set_style_bg_color(sw, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_shadow_width(sw, 0, LV_PART_KNOB);
+    lv_obj_set_style_anim_duration(sw, 145, LV_PART_MAIN);
+    lv_obj_set_ext_click_area(sw, 7);
+}
 
 inline bool is_round_page(lv_obj_t *page)
 {
@@ -85,7 +100,7 @@ inline lv_obj_t *create_header(
     lv_obj_align(header, LV_ALIGN_TOP_MID, 0, header_top);
     lv_obj_set_style_bg_color(header, lv_color_hex(COLOR_BACKGROUND), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(header, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(header, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_width(header, 0, LV_PART_MAIN);
     lv_obj_set_style_border_side(header, LV_BORDER_SIDE_BOTTOM, LV_PART_MAIN);
     lv_obj_set_style_border_color(header, lv_color_hex(COLOR_BORDER), LV_PART_MAIN);
     lv_obj_clear_flag(header, LV_OBJ_FLAG_SCROLLABLE);
@@ -97,7 +112,7 @@ inline lv_obj_t *create_header(
         const lv_coord_t back_x = horizontal_margin;
         lv_obj_set_size(back_button, back_size, back_size);
         lv_obj_align(back_button, LV_ALIGN_LEFT_MID, back_x, 0);
-        lv_obj_set_style_radius(back_button, 8, LV_PART_MAIN);
+        lv_obj_set_style_radius(back_button, LV_RADIUS_CIRCLE, LV_PART_MAIN);
         lv_obj_set_style_border_width(back_button, 0, LV_PART_MAIN);
         lv_obj_set_style_shadow_width(back_button, 0, LV_PART_MAIN);
         lv_obj_set_style_bg_opa(back_button, LV_OPA_TRANSP, LV_PART_MAIN);
@@ -107,27 +122,20 @@ inline lv_obj_t *create_header(
 
         lv_obj_t *back_icon = lv_label_create(back_button);
         lv_label_set_text(back_icon, LV_SYMBOL_LEFT);
-        lv_obj_set_style_text_font(back_icon, &hosino_font_20, LV_PART_MAIN);
+        lv_obj_set_style_text_font(back_icon, &lv_font_montserrat_20, LV_PART_MAIN);
         lv_obj_set_style_text_color(back_icon, lv_color_hex(COLOR_PRIMARY_TEXT), LV_PART_MAIN);
         lv_obj_center(back_icon);
     }
 
     lv_obj_update_layout(page);
-    const lv_coord_t title_x = round_page
-                               ? ((back_button != nullptr) ? horizontal_margin + 68 : horizontal_margin + 10)
-                               : ((back_button != nullptr) ? horizontal_margin + 60 : horizontal_margin);
-    lv_coord_t title_width = lv_obj_get_width(page) - title_x - horizontal_margin;
-    if (title_width < 1) {
-        title_width = 1;
-    }
-
     lv_obj_t *title_label = lv_label_create(header);
     lv_label_set_text(title_label, title);
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(title_label, title_width);
     lv_obj_set_style_text_font(title_label, &hosino_font_20, LV_PART_MAIN);
     lv_obj_set_style_text_color(title_label, lv_color_hex(COLOR_PRIMARY_TEXT), LV_PART_MAIN);
-    lv_obj_align(title_label, LV_ALIGN_LEFT_MID, title_x, 0);
+    lv_obj_set_width(title_label, lv_pct(62));
+    lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(title_label);
 
     return back_button;
 }
@@ -160,7 +168,7 @@ inline void init_list_styles(
 {
     lv_style_init(&list);
     lv_style_set_pad_all(&list, 0);
-    lv_style_set_pad_row(&list, 6);
+    lv_style_set_pad_row(&list, 8);
     lv_style_set_border_width(&list, 0);
     lv_style_set_radius(&list, 0);
     lv_style_set_bg_color(&list, lv_color_hex(COLOR_BACKGROUND));
@@ -172,20 +180,20 @@ inline void init_list_styles(
     lv_style_set_pad_ver(&row, 12);
     lv_style_set_pad_column(&row, 14);
     lv_style_set_border_width(&row, 0);
-    lv_style_set_radius(&row, 6);
+    lv_style_set_radius(&row, 20);
     lv_style_set_bg_color(&row, lv_color_hex(COLOR_SURFACE));
     lv_style_set_bg_opa(&row, LV_OPA_COVER);
     lv_style_set_text_font(&row, &hosino_font_20);
     lv_style_set_text_color(&row, lv_color_hex(COLOR_PRIMARY_TEXT));
 
     lv_style_init(&section);
-    lv_style_set_text_font(&section, &hosino_font_18);
+    lv_style_set_text_font(&section, &hosino_font_16);
     lv_style_set_text_color(&section, lv_color_hex(COLOR_SECONDARY_TEXT));
     lv_style_set_bg_color(&section, lv_color_hex(COLOR_BACKGROUND));
     lv_style_set_bg_opa(&section, LV_OPA_TRANSP);
-    lv_style_set_pad_left(&section, 4);
+    lv_style_set_pad_left(&section, 14);
     lv_style_set_pad_right(&section, 4);
-    lv_style_set_pad_top(&section, 16);
+    lv_style_set_pad_top(&section, 10);
     lv_style_set_pad_bottom(&section, 4);
 
     lv_style_init(&pressed);
@@ -236,6 +244,7 @@ inline lv_obj_t *add_info_row(
 {
     lv_obj_t *row = lv_list_add_button(list, icon, nullptr);
     lv_obj_add_style(row, &row_style, LV_PART_MAIN);
+    lv_obj_set_flex_align(row,LV_FLEX_ALIGN_START,LV_FLEX_ALIGN_CENTER,LV_FLEX_ALIGN_CENTER);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_CLICKABLE);
 
     lv_obj_t *name_label = lv_label_create(row);

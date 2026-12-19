@@ -16,6 +16,7 @@
 #include "esp_netif.h"
 #include "esp_tls_errors.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "freertos/task.h"
 #include "lwip/tcpip.h"
 #include "nvs.h"
@@ -31,6 +32,9 @@ constexpr const char *RequestTag="bili_request";
 const char *requestRoute(const char *path) {
     struct Route { const char *path; const char *name; };
     static constexpr Route routes[]={
+        {"/v1/dm/sessions","dm_sessions"},{"/v1/dm/messages","dm_messages"},
+        {"/v1/dm/send","dm_send"},{"/v1/dm/read","dm_read"},
+        {"/v1/dm/recall","dm_recall"},{"/v1/dm/settings","dm_settings"},
         {"/v1/feed","feed"},{"/v1/search","search"},{"/v1/video","detail"},
         {"/v1/me","me"},{"/v1/folders","folders"},{"/v1/favorites","favorites"},
         {"/v1/favorite","favorite_write"},{"/v1/auth/qr","qr"},
@@ -147,7 +151,7 @@ void clearQr(Model &m) {
 void clearAccount(Model &m,AccountState state) {
     m.account=state;
     m.mid=0; m.level=0; m.coins=0;
-    m.name[0]=m.vip[0]=0;
+    m.name[0]=m.vip[0]=m.avatar[0]=0;
     clearQr(m);
 }
 void readAccount(Model &m,cJSON *data) {
@@ -166,6 +170,8 @@ void readAccount(Model &m,cJSON *data) {
     m.mid=static_cast<uint64_t>(number(data,"mid"));
     m.level=static_cast<int>(number(data,"level")); m.coins=number(data,"coins");
     text(m.name,sizeof(m.name),str(data,"name")); text(m.vip,sizeof(m.vip),str(data,"vip_label"));
+    const auto *avatar=str(data,"avatar");
+    text(m.avatar,sizeof(m.avatar),strlen(avatar)<sizeof(m.avatar)?avatar:"");
 }
 enum class AuthError { Other, CredentialsInvalid, QrMissing, Storage };
 AuthError authError(const char *code) {
@@ -256,7 +262,19 @@ bool validBase(const char *base) {
 void commit(Worker &w,Model &m) {
     if(xSemaphoreTake(w.mutex,portMAX_DELAY)==pdTRUE) { ++m.revision; w.model=m; xSemaphoreGive(w.mutex); }
 }
+int64_t statCount(cJSON *item,const char *key) {
+    const auto *field=cJSON_GetObjectItemCaseSensitive(item,key);
+    if(!cJSON_IsNumber(field))return -1;
+    const double n=field->valuedouble;
+    return n>=0&&n<=9007199254740991.0&&n==std::floor(n)?static_cast<int64_t>(n):-1;
+}
+template<size_t N>
+void readPicture(char (&dest)[N],cJSON *item,const char *key="avatar") {
+    const char *value=str(item,key);
+    text(dest,N,strlen(value)<N?value:"");
+}
 void readVideo(Video &v,cJSON *data) {
+    v.views=statCount(data,"view_count"); v.danmaku=statCount(data,"danmaku_count");
     text(v.bvid,sizeof(v.bvid),str(data,"bvid")); text(v.title,sizeof(v.title),str(data,"title"));
     const char *cover=str(data,"cover");
     // Never turn a truncated remote URL into a different resource. Invalid or
@@ -381,7 +399,11 @@ cJSON *request(Worker &w,Model &m,const char *path,esp_http_client_method_t meth
     cfg.url=url; cfg.method=method; cfg.timeout_ms=1800; cfg.buffer_size=2048; cfg.buffer_size_tx=1024;
     cfg.crt_bundle_attach=esp_crt_bundle_attach; cfg.disable_auto_redirect=true;
     const bool keep=method==HTTP_METHOD_GET&&!body&&!cleanup&&!w.media_active&&!w.offline_active.load();
-    if(!keep||esp_timer_get_time()>=w.browse_http_until) w.closeBrowseHttp();
+    // Start a VOD on the just-used, authenticated same-origin GET socket.
+    // It is consumed exactly once, never pooled for a future GET or media.
+    const bool create=method==HTTP_METHOD_POST&&body&&*body&&!cleanup&&!w.media_active&&
+        (!strcmp(path,"/v1/playbacks")||!strcmp(path,"/v1/playbacks?wait_ready=1"));
+    if((!keep&&!create)||esp_timer_get_time()>=w.browse_http_until) w.closeBrowseHttp();
     auto *buffer=static_cast<char *>(heap_caps_malloc(capacity+1,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));
     if(!buffer) { trace.result=ESP_ERR_NO_MEM; text(m.error,sizeof(m.error),"响应缓冲区不足"); return nullptr; }
     const int64_t deadline=esp_timer_get_time()+(cleanup?4:timeoutSeconds)*1000000LL;
@@ -397,6 +419,10 @@ cJSON *request(Worker &w,Model &m,const char *path,esp_http_client_method_t meth
         const bool reused=http!=nullptr;
         if(reused) {
             if(esp_http_client_set_url(http,url)!=ESP_OK) { w.closeBrowseHttp();continue; }
+            if(create&&(esp_http_client_set_method(http,method)!=ESP_OK||
+                       esp_http_client_set_header(http,"Content-Type","application/json")!=ESP_OK)) {
+                w.closeBrowseHttp();continue;
+            }
             trace.reused=true;
         } else {
             trace.phase="dns";
@@ -412,9 +438,8 @@ cJSON *request(Worker &w,Model &m,const char *path,esp_http_client_method_t meth
                (body && esp_http_client_set_header(http,"Content-Type","application/json")!=ESP_OK)) {
                 esp_http_client_cleanup(http);trace.result=ESP_ERR_NO_MEM;break;
             }
-            if(active()&&method==HTTP_METHOD_POST&&(!strcmp(path,"/v1/playbacks")||!strcmp(path,"/v1/playbacks?wait_ready=1")))
-                activity.cleanup=true;
         }
+        if(create&&active()) activity.cleanup=true;
         attemptedHttp=true;
         const auto start=esp_timer_get_time();
         transferResponse(http,body,length,buffer,capacity,deadline,requestActive,&activity,&trace);
@@ -425,9 +450,12 @@ cJSON *request(Worker &w,Model &m,const char *path,esp_http_client_method_t meth
             break;
         }
         esp_http_client_cleanup(http);w.browse_http=nullptr;w.browse_http_until=0;
-        // Servers and access points may close idle sockets. Only a read-only
-        // request with no HTTP response can be retried, within its original deadline.
-        if(!reused||trace.status||trace.used||tlsFlags||!active()||esp_timer_get_time()>=deadline) break;
+        // No VOD body was sent if opening the socket itself failed. After
+        // even one write attempt, never replay a create, including on timeout.
+        const bool canRetry=keep||(create&&!strcmp(trace.phase,"open")&&trace.result!=ESP_OK&&
+                                  w.foreground.load()&&!w.stop.load());
+        if(!canRetry||!reused||trace.status||trace.used||tlsFlags||!active()||esp_timer_get_time()>=deadline) break;
+        activity.cleanup=cleanup;
         trace.declared=-1;trace.complete=false;attemptedHttp=false;
     }
     const size_t used=trace.used;
@@ -493,7 +521,7 @@ bool bridgeSupportsNativeAspect(Worker &w,Model &m) {
     if(w.native_aspect_known) return w.native_aspect_supported;
     char savedError[sizeof(m.error)];
     text(savedError,sizeof(savedError),m.error);
-    cJSON *root=request(w,m,"/v1/health",HTTP_METHOD_GET,nullptr,false,2048,5);
+    cJSON *root=request(w,m,"/v1/health",HTTP_METHOD_GET,nullptr,false,4096,5);
     text(m.error,sizeof(m.error),savedError);
     if(root) {
         const cJSON *data=cJSON_GetObjectItemCaseSensitive(root,"data");
@@ -505,6 +533,8 @@ bool bridgeSupportsNativeAspect(Worker &w,Model &m) {
         m.offline_support=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(capabilities,"offline_stream_options"))?
             VodSupport::Available:VodSupport::Legacy;
         m.comment_publish=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(capabilities,"comment_publish"));
+        m.dm_recall=flag(capabilities,"dm_recall");
+        m.dm_settings=flag(capabilities,"dm_settings");
         m.watch_extras=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(capabilities,"watch_extras"));
         m.live_playback=cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(capabilities,"live_playback"));
         const auto *supported=cJSON_GetObjectItemCaseSensitive(capabilities,"video_interactions");
@@ -869,6 +899,7 @@ void readImages(char (&images)[4][384],cJSON *source) {
 }
 void readExtra(ExtraItem &out,cJSON *item,ExtraKind kind) {
     out={};
+    readPicture(out.avatar,item);
     text(out.kind,sizeof(out.kind),str(item,"kind"));
     text(out.title,sizeof(out.title),str(item,"title"));
     if(!out.title[0]) text(out.title,sizeof(out.title),str(item,"name"));
@@ -1245,6 +1276,7 @@ void retryPlayback(Worker &w,Model &m,Pending &pending,double target,uint32_t se
         beginLive(w,m,pending,ref);
     } else beginPlayback(w,m,pending,target);
 }
+#include "BiliDirectClient.inc"
 void execute(Worker &w,Model &m,Pending &pending,const Command &cmd) {
     if((cmd.op==Op::Seek||cmd.op==Op::Retry)&&(!cmd.playback_serial||cmd.playback_serial!=m.playback_serial)) return;
     if(cmd.op==Op::Pause&&cmd.playback_serial&&cmd.playback_serial!=m.playback_serial) return;
@@ -1281,7 +1313,12 @@ void execute(Worker &w,Model &m,Pending &pending,const Command &cmd) {
     else if(cmd.op==Op::Logout||cmd.op==Op::Qr||cmd.op==Op::PollQr||cmd.op==Op::Favorite||cmd.op==Op::Interaction||
             cmd.op==Op::WatchLaterWrite)
         w.browse.clear(true);
+    if(cmd.op==Op::Configure||cmd.op==Op::Logout||cmd.op==Op::Qr||cmd.op==Op::PollQr||cmd.op==Op::Me)
+        m.direct.reset();
     if(m.configured&&w.browse.restore(cmd,m,esp_timer_get_time())) return;
+    if(cmd.op>=Op::DirectList&&cmd.op<=Op::DirectSetting) {
+        directRequest(w,m,cmd);return;
+    }
     if(cmd.op==Op::CheckCapabilities) {
         if(m.configured&&!w.media_active&&!pending.active) (void)bridgeSupportsNativeAspect(w,m);
         return;
@@ -1511,6 +1548,7 @@ void execute(Worker &w,Model &m,Pending &pending,const Command &cmd) {
             auto &comment=m.comments[m.comment_count++]; comment={};
             const char *id=str(item,"id"); if(validCommentId(id)) text(comment.id,sizeof(comment.id),id);
             text(comment.author,sizeof(comment.author),str(item,"author"));
+            readPicture(comment.avatar,item);
             text(comment.message,sizeof(comment.message),str(item,"text"));
             readImages(comment.images,item);
             comment.author_mid=static_cast<uint64_t>(number(item,"author_mid"));
@@ -1542,11 +1580,16 @@ void execute(Worker &w,Model &m,Pending &pending,const Command &cmd) {
     } else if(cmd.op==Op::Author) {
         m.author_mid=static_cast<uint64_t>(number(data,"mid"));
         text(m.author_name,sizeof(m.author_name),str(data,"name"));
+        readPicture(m.author_avatar,data);
         text(m.author_description,sizeof(m.author_description),str(data,"description"));
     } else if(cmd.op==Op::Detail) {
         readVideo(m.selected,data); m.part_count=0;
         text(m.selected_description,sizeof(m.selected_description),str(data,"description"));
-        m.selected_views=static_cast<uint64_t>(number(data,"view_count"));
+        m.selected_views=m.selected.views<0?0:static_cast<uint64_t>(m.selected.views);
+        readPicture(m.selected_avatar,data,"author_avatar");
+        m.selected_likes=statCount(data,"like_count");m.selected_coins=statCount(data,"coin_count");
+        m.selected_favorites=statCount(data,"favorite_count");m.selected_shares=statCount(data,"share_count");
+        m.selected_replies=statCount(data,"reply_count");m.selected_danmaku=m.selected.danmaku;
         auto *parts=cJSON_GetObjectItemCaseSensitive(data,"pages"); cJSON *item;
         cJSON_ArrayForEach(item,parts) {
             if(m.part_count==PartCount) break;
@@ -1730,7 +1773,7 @@ void Worker::task(void *argument) {
     if(!m) { w.done.store(true); state.reset(); vTaskDeleteWithCaps(nullptr); return; }
     new(m) Model; loadConfig(w,*m); commit(w,*m);
     Pending pending; Command cmd; int64_t lastPoll=0;
-    bool moreCovers=false;
+    bool moreCovers=false,profileRequested=false;
     while(!w.stop.load()) {
         if(!w.foreground.load()) {
             w.closeBrowseHttp();
@@ -1752,6 +1795,25 @@ void Worker::task(void *argument) {
         if(w.browse_http&&esp_timer_get_time()>=w.browse_http_until) w.closeBrowseHttp();
         if(xQueueReceive(w.queue,&cmd,moreCovers?0:pdMS_TO_TICKS(80))==pdTRUE) {
             if(w.covers) w.covers->closeHttp();
+            if(cmd.op==Op::DirectHistory&&cmd.value==-99) {
+                const auto old=m->direct;
+                if(!old||old->page!=1||old->peer!=cmd.author_mid||old->account!=cmd.folder||
+                   m->mid!=cmd.folder||w.media_active||pending.active)continue;
+                m->error[0]=0;
+                directRequest(w,*m,cmd);
+                if(m->mid!=cmd.folder) {commit(w,*m);continue;}
+                const auto now=m->direct;
+                if(!now||m->error[0]){m->direct=old;m->error[0]=0;continue;}
+                bool changed=old->count!=now->count||strcmp(now->latest,old->latest)||
+                    old->pinned!=now->pinned||old->muted!=now->muted;
+                for(unsigned i=0;!changed&&i<now->count;i++){
+                    const auto &a=now->rows[i];const auto &b=old->rows[i];
+                    changed=strcmp(a.id,b.id)||strcmp(a.kind,b.kind)||strcmp(a.text,b.text)||a.can_recall!=b.can_recall;
+                }
+                if(!changed)m->direct=old;
+                else {m->completed_serial=cmd.serial;commit(w,*m);}
+                continue;
+            }
             if(isVideoPage(cmd.op)||cmd.op==Op::Folders) { m->count=0; m->more=false; m->page=cmd.page; }
             if(cmd.op==Op::Comments||cmd.op==Op::CommentReplies) {
                 m->comment_count=0; m->more=false; m->page=cmd.page; m->comments_page=0;
@@ -1765,8 +1827,24 @@ void Worker::task(void *argument) {
                 for(auto &image:m->extra_images) image[0]=0;
             }
             m->busy=true; commit(w,*m); execute(w,*m,pending,cmd); memset(cmd.token,0,sizeof(cmd.token));
+            if(cmd.op==Op::DirectSend)memset(cmd.text,0,sizeof(cmd.text));
+            if(cmd.op==Op::Configure)profileRequested=false;
             if(cmd.op==Op::OfflineDownload) w.offline_active.store(false);
             m->completed_serial=cmd.serial; m->busy=false; commit(w,*m);
+            // Publish the feed before the profile lookup. Never turn a profile
+            // failure into a feed error, and leave foreground commands first.
+            if(!profileRequested&&cmd.op==Op::Feed&&m->configured&&m->count&&!m->error[0]&&
+               m->account==AccountState::Unknown&&w.foreground.load()&&!w.stop.load()&&
+               !pending.active&&!w.media_active&&uxQueueMessagesWaiting(w.queue)==0) {
+                profileRequested=true;
+                fetchAccount(w,*m);
+                m->error[0]=0;
+                if(m->account==AccountState::SignedIn||m->account==AccountState::SignedOut) {
+                    Command profile;profile.op=Op::Me;
+                    w.browse.remember(profile,*m,esp_timer_get_time());
+                    commit(w,*m);
+                }
+            }
         }
         if(pending.active&&esp_timer_get_time()>=pending.next) { pollPlayback(w,*m,pending); commit(w,*m); }
         if(w.vod_pause_until&&esp_timer_get_time()>=w.vod_pause_until) {

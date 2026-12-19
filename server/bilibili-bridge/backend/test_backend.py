@@ -123,6 +123,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(set(health["data"]), {"version", "source_session_ready", "account_logged_in", "capabilities"})
         self.assertEqual(set(health["data"]["capabilities"]), {"adaptive_video_fps", "native_video_aspect", "comment_publish",
+                        "direct_messages", "dm_settings", "dm_recall",
                         "vod_stream_options", "vod_fast_control", "watch_extras", "video_interactions", "offline_download", "offline_stream_options", "live_playback"})
         self.assertIs(health["data"]["capabilities"]["vod_fast_control"], True)
         self.assertIs(health["data"]["capabilities"]["vod_stream_options"], True)

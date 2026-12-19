@@ -225,6 +225,11 @@ void player_close_input_io(esp_player_stream_t *stream)
         return;
     }
     if (stream->input_handle && stream->input_state == ESP_PLAYER_INPUT_OPENED) {
+        if (player_is_douyin_feed(stream)) {
+            // Bound the cooperative read wait. GMF still interrupts the socket
+            // and joins its reader before the stream may be released.
+            esp_gmf_io_set_task_timeout(stream->input_handle, 25);
+        }
         esp_gmf_io_close(stream->input_handle);
     }
     stream->input_state = ESP_PLAYER_INPUT_CLOSED;
