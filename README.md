@@ -8,11 +8,13 @@
 
 ## 软件动图演示
 
-这 9 段循环动图来自电脑上的 LVGL 测试程序，使用演示素材和模拟数据。点击动图可放大查看。界面随开发版本略有差异，动图速度不代表手表帧率或联网速度。 [打包下载全部 GIF](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-demos.zip)
+这 9 段演示由电脑上的 LVGL 测试程序重新录制，每 20 毫秒采集一次画面。GIF 合并连续相同的画面，保留原本的停顿。没有补帧或加速。演示使用模拟数据，实际画面更新频率随操作变化，不能用它衡量手表帧率或联网速度。
+
+[下载 9 段 GIF 和同内容 MP4](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-demos-smooth.zip) · 点击动图可单独查看。浏览器同时播放多张动图较慢时，可以用包内的 MP4。
 
 | 哔哩哔哩 · 简介与评论 | 抖音 · 半屏评论 | 红果短剧 · 选集 |
 | :--: | :--: | :--: |
-| [![从推荐进入详情，切换简介与评论，打开播放器](docs/demos/bilibili-motion.gif)](docs/demos/bilibili-motion.gif) | [![上下换片，展开半屏评论，再浏览个人页](docs/demos/douyin-motion.gif)](docs/demos/douyin-motion.gif) | [![从剧场进入详情，追剧并选集](docs/demos/hongguo-motion.gif)](docs/demos/hongguo-motion.gif) |
+| [![从推荐进入详情，切换简介与评论，打开播放器](docs/demos/bilibili-motion.gif)](docs/demos/bilibili-motion.gif) | [![上下换片，展开半屏评论，再浏览个人页](docs/demos/douyin-motion.gif)](docs/demos/douyin-motion.gif) | [![在播放页追剧，上拉展开选集面板，切到第 4 集](docs/demos/hongguo-motion.gif)](docs/demos/hongguo-motion.gif) |
 
 | 系统 · 控制中心 | 设置 · 亮度与音量 | 星野语音 · 录音到回复 |
 | :--: | :--: | :--: |

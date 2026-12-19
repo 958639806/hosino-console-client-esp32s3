@@ -2,7 +2,7 @@
 
 适用 **Waveshare ESP32-S3-Touch-AMOLED-2.16**，16 MiB Flash、8 MiB 八线 PSRAM、480 × 480 屏幕。
 
-**[固件包](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-firmware.zip)** · [源码包](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-source.zip) · [9 段 GIF](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-demos.zip) · [SHA-256 校验清单](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/SHA256SUMS.txt)
+**[固件包](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-firmware.zip)** · [源码包](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-source.zip) · [新版 GIF 与 MP4](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/hosino-esp32s3-v0.25.0-demos-smooth.zip) · [原版校验清单](https://github.com/958639806/hosino-console-client-esp32s3/releases/download/v0.25.0/SHA256SUMS.txt)
 
 > **升级提醒**　v0.24.0 的应用分区只有 8 MiB。新版使用 14 MiB，设置区也已移位。旧布局不能直接写入新版应用，请备份后按[安装与升级说明](docs/FLASHING.md)操作。
 
@@ -15,11 +15,13 @@
 
 ## 软件动图演示
 
-这 9 段循环动图来自电脑上的 LVGL 测试程序，使用演示素材和模拟数据。点击动图可放大查看。界面随开发版本略有差异，动图速度不代表手表帧率或联网速度。
+这 9 段演示由电脑上的 LVGL 测试程序重新录制，每 20 毫秒采集一次画面。GIF 合并连续相同的画面，保留原本的停顿。没有补帧或加速。演示使用模拟数据，实际画面更新频率随操作变化，不能用它衡量手表帧率或联网速度。
+
+新版演示包 `hosino-esp32s3-v0.25.0-demos-smooth.zip` 的 SHA-256 为 `84fcf8c7dc3362f5a0508936b7b4931da1b380569d4f91d86ec67b690e264528`。原始版本的固件、源码、动图包和校验清单均保留。
 
 | 哔哩哔哩 · 简介与评论 | 抖音 · 半屏评论 | 红果短剧 · 选集 |
 | :--: | :--: | :--: |
-| [![从推荐进入详情，切换简介与评论，打开播放器](docs/demos/bilibili-motion.gif)](docs/demos/bilibili-motion.gif) | [![上下换片，展开半屏评论，再浏览个人页](docs/demos/douyin-motion.gif)](docs/demos/douyin-motion.gif) | [![从剧场进入详情，追剧并选集](docs/demos/hongguo-motion.gif)](docs/demos/hongguo-motion.gif) |
+| [![从推荐进入详情，切换简介与评论，打开播放器](docs/demos/bilibili-motion.gif)](docs/demos/bilibili-motion.gif) | [![上下换片，展开半屏评论，再浏览个人页](docs/demos/douyin-motion.gif)](docs/demos/douyin-motion.gif) | [![在播放页追剧，上拉展开选集面板，切到第 4 集](docs/demos/hongguo-motion.gif)](docs/demos/hongguo-motion.gif) |
 
 | 系统 · 控制中心 | 设置 · 亮度与音量 | 星野语音 · 录音到回复 |
 | :--: | :--: | :--: |
